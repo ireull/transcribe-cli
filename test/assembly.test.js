@@ -113,6 +113,56 @@ test('detectLanguage=false отправляет явный language_code без 
   assert.ok(!('language_detection' in calls.submitBody));
 });
 
+test('speechModels и keyterms уходят в запрос как speech_models и keyterms_prompt', async () => {
+  const calls = fakeApi();
+  await transcribeAssembly(audio, {
+    ...OPTS,
+    speechModels: ['assemblyai-stt-3-7', 'universal-2'],
+    keyterms: ['собес', 'product-market fit'],
+  });
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ['собес', 'product-market fit']);
+});
+
+test('без speechModels и keyterms модель и словарь в запрос не попадают', async () => {
+  const calls = fakeApi();
+  await transcribeAssembly(audio, { ...OPTS, speechModels: [], keyterms: [] });
+  assert.ok(!('speech_models' in calls.submitBody));
+  assert.ok(!('keyterms_prompt' in calls.submitBody));
+  await transcribeAssembly(audio, OPTS);
+  assert.ok(!('speech_models' in calls.submitBody));
+  assert.ok(!('keyterms_prompt' in calls.submitBody));
+  // null вместо списка — не повод упасть уже после загрузки аудио.
+  await transcribeAssembly(audio, { ...OPTS, speechModels: null, keyterms: null });
+  assert.ok(!('speech_models' in calls.submitBody));
+  assert.ok(!('keyterms_prompt' in calls.submitBody));
+});
+
+test('speechModels и keyterms независимы: один параметр не тянет в запрос другой', async () => {
+  const calls = fakeApi();
+  await transcribeAssembly(audio, { ...OPTS, speechModels: ['assemblyai-stt-3-7'] });
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7']);
+  assert.ok(!('keyterms_prompt' in calls.submitBody));
+  await transcribeAssembly(audio, { ...OPTS, keyterms: ['собес'] });
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ['собес']);
+  assert.ok(!('speech_models' in calls.submitBody));
+});
+
+test('speechModel — модель, которой запись распознана на самом деле', async () => {
+  fakeApi([() => res(200, {
+    status: 'completed',
+    audio_duration: 4,
+    speech_model_used: 'universal-2',
+    utterances: [{ speaker: 'A', start: 0, end: 2000, text: 'привет' }],
+  })]);
+  const used = await transcribeAssembly(audio, { ...OPTS, speechModels: ['assemblyai-stt-3-7', 'universal-2'] });
+  assert.equal(used.speechModel, 'universal-2');
+
+  fakeApi(); // ответ без speech_model_used
+  const unknown = await transcribeAssembly(audio, OPTS);
+  assert.equal(unknown.speechModel, '');
+});
+
 test('транзиентные 5xx/сетевые сбои поллинга переживаются БЕЗ пересабмита job', async () => {
   const calls = fakeApi([
     () => res(503, {}),

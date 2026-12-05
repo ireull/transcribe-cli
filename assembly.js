@@ -105,8 +105,15 @@ export async function uploadAssembly(audioPath, {
   return upload_url;
 }
 
+// speechModels — список моделей по приоритету (speech_models). Без него AssemblyAI берёт
+// дефолт аккаунта, и язык, которого в дефолтной модели нет, молча уходит на запасную: так
+// русский распознавала старая universal-2, хотя у AssemblyAI уже была модель с русским.
+// keyterms — слова и фразы, которые модель должна узнавать (keyterms_prompt): жаргон,
+// названия инструментов, имена. Пустые и не переданные параметры в запрос не попадают.
 export async function transcribeAssembly(audioPath, {
   apiKey, lang = 'ru', detectLanguage = false, speakersExpected = 0, log = () => {},
+  speechModels = [],
+  keyterms = [],
   pollIntervalMs = 3000,
   pollTimeoutMs = 60 * 60000, // дедлайн всего поллинга; иначе завис job = завис вызывающий
   uploadTimeoutMs = UPLOAD_TIMEOUT_MS,
@@ -133,6 +140,8 @@ export async function transcribeAssembly(audioPath, {
   if (detectLanguage) submitBody.language_detection = true; // авто-язык; language_code НЕ слать
   else submitBody.language_code = lang; // ручной язык
   if (speakersExpected > 0) submitBody.speakers_expected = speakersExpected;
+  if (speechModels?.length) submitBody.speech_models = speechModels;
+  if (keyterms?.length) submitBody.keyterms_prompt = keyterms;
   const sub = await withRetry(
     () => fetchWithTimeout(`${API}/transcript`, {
       method: 'POST',
@@ -252,5 +261,7 @@ export async function transcribeAssembly(audioPath, {
     duration,
     speakers: new Set(utterances.map(u => u.speaker)).size,
     diarizationFallback,
+    // Модель, которая распознала запись на самом деле: по ней вызывающий видит уход на запасную.
+    speechModel: t.speech_model_used || '',
   };
 }
