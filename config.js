@@ -37,6 +37,18 @@ const DEFAULTS = {
   // транскрипт+спикеры в одном вызове, можно задать число спикеров).
   provider: 'deepgram',
   assemblyKey: '',
+  // AssemblyAI: модели по приоритету (speech_models), словарь терминов (keyterms_prompt) и замены
+  // после распознавания ([{ "from": "регулярка целого слова", "to": "как писать" }]).
+  // null — встроенные (vocabulary.js; уходят только для русского или при автоопределении);
+  // массив — ровно он при любом языке, [] — не слать/без замен.
+  assemblySpeechModels: null,
+  assemblyKeyterms: null,
+  assemblyReplacements: null,
+  // Свои замены: добавляются к тому, что получилось из assemblyReplacements.
+  assemblyExtraReplacements: [],
+  // AssemblyAI определяет язык сам (language_detection), только если включено и это, и
+  // autoLang. Иначе при autoLang — русский, без него — lang: см. README, «Провайдер транскрипции».
+  assemblyAutoLang: false,
   // Переименовывать исходную запись на Google Drive в имя транскрипта
   // (только для generic-имён — кодов встреч). Требует Editor-доступа SA
   // и спрашивает подтверждение перед каждым переименованием. По умолчанию выкл.

@@ -38,6 +38,12 @@ test('loadConfig: старый конфиг без новых полей пол�
   assert.equal(cfg.apiKey, 'old');          // сохранённое осталось
   assert.equal(cfg.autoLang, true);          // новое поле — из DEFAULTS
   assert.equal(cfg.summaryModel, 'gemini-3.5-flash');
+  // AssemblyAI: null — встроенные модели, словарь и замены (vocabulary.js), язык явный.
+  assert.equal(cfg.assemblySpeechModels, null);
+  assert.equal(cfg.assemblyKeyterms, null);
+  assert.equal(cfg.assemblyAutoLang, false);
+  assert.equal(cfg.assemblyReplacements, null);
+  assert.deepEqual(cfg.assemblyExtraReplacements, []);
 });
 
 test('loadConfig: миграция старой OpenRouter-модели → Gemini-дефолт', () => {

@@ -1,5 +1,6 @@
 import { createReadStream, statSync } from 'fs';
 import { fetchWithTimeout, isRetriableStatus, sleep, withRetry } from './http.js';
+import { applyReplacements, compileReplacements } from './vocabulary.js';
 
 // AssemblyAI — облачный провайдер: транскрипт + диаризация в одном вызове,
 // с подсказкой числа спикеров (speakers_expected). Язык задаётся явно или
@@ -45,6 +46,37 @@ export function isDiarizationCollapsed(utterances, duration) {
 }
 
 const textLength = (arr) => arr.reduce((n, u) => n + (u.transcript || '').length, 0);
+
+// Обрывки диаризации: реплика до MAX_FRAGMENT_WORDS слов без знака на конце, после которой
+// ДРУГОЙ спикер продолжает со строчной буквы, — начало его фразы («Мы нашли» / «себе» /
+// «новую Катю, которую…»). Такая реплика вливается в следующую. Принимает её только реплика
+// длиннее MAX_FRAGMENT_WORDS: иначе цепочка коротких реплик («Ну» / «да» / «нет» / «конечно.»)
+// схлопнулась бы в одну. Порог и правило — как endsMidPhrase у Deepgram (transcribe.js).
+// Замер 06.12.2026 на парах universal-2/stt-3-7: согласие спикеров по словам с stt-3-7
+// 98,28→98,63 % (Phoenix #3, 2:35:49) и 98,44→98,90 % (интервью 36 мин); порог 4–6 слов хуже.
+const MAX_FRAGMENT_WORDS = 3;
+// Знак на конце, в том числе перед закрывающей кавычкой или скобкой: «Да.» — законченная фраза.
+const TERMINAL = /[.,!?…:;][»"'”’)\]]*$/;
+
+const wordCount = (text) => text.split(/\s+/).filter(Boolean).length;
+
+export function attachFragments(utterances = []) {
+  const out = [...utterances];
+  for (let i = out.length - 2; i >= 0; i--) {
+    const cur = out[i], next = out[i + 1];
+    const text = (cur.transcript || '').trim();
+    const nextText = (next.transcript || '').trim();
+    const words = wordCount(text);
+    if (words >= 1 && words <= MAX_FRAGMENT_WORDS
+        && !TERMINAL.test(text)
+        && next.speaker !== cur.speaker
+        && /^\p{Ll}/u.test(nextText) // первая буква строчная; цифра или знак — не строчная
+        && wordCount(nextText) > MAX_FRAGMENT_WORDS) {
+      out.splice(i, 2, { ...next, start: cur.start, transcript: `${text} ${nextText}` });
+    }
+  }
+  return out;
+}
 
 // Абзацы уже посчитанного job'а — отдельный ресурс того же транскрипта, повторно
 // НЕ биллится. Нужны только как фоллбэк, поэтому вызывающий гасит сетевые ошибки:
@@ -110,10 +142,15 @@ export async function uploadAssembly(audioPath, {
 // русский распознавала старая universal-2, хотя у AssemblyAI уже была модель с русским.
 // keyterms — слова и фразы, которые модель должна узнавать (keyterms_prompt): жаргон,
 // названия инструментов, имена. Пустые и не переданные параметры в запрос не попадают.
+// mergeFragments — обрывки диаризации вливаются в фразу следующего спикера (attachFragments);
+// replacements — правила {from, to} поверх текста реплик (vocabulary.js, ASSEMBLY_REPLACEMENTS).
+// По умолчанию оба выключены: вызывающие без этих опций получают текст как раньше.
 export async function transcribeAssembly(audioPath, {
   apiKey, lang = 'ru', detectLanguage = false, speakersExpected = 0, log = () => {},
   speechModels = [],
   keyterms = [],
+  mergeFragments = false,
+  replacements = [],
   pollIntervalMs = 3000,
   pollTimeoutMs = 60 * 60000, // дедлайн всего поллинга; иначе завис job = завис вызывающий
   uploadTimeoutMs = UPLOAD_TIMEOUT_MS,
@@ -124,6 +161,8 @@ export async function transcribeAssembly(audioPath, {
   uploadUrl = '',
 }) {
   if (!apiKey) throw new Error('Нет ключа AssemblyAI');
+  // Неверное правило замены — ошибка до загрузки и платного распознавания.
+  const rules = compileReplacements(replacements);
 
   // 1. Загрузка аудио (raw bytes) → upload_url.
   const upload_url = uploadUrl || await uploadAssembly(audioPath, {
@@ -256,6 +295,17 @@ export async function transcribeAssembly(audioPath, {
     }
   }
 
+  // 6. Обрывки — к фразе следующего спикера, затем замены по словарю (обе опции по умолчанию выкл).
+  if (mergeFragments) utterances = attachFragments(utterances);
+  let replaced = 0;
+  if (rules.length) {
+    utterances = utterances.map(u => {
+      const r = applyReplacements(u.transcript, rules);
+      replaced += r.count;
+      return r.count ? { ...u, transcript: r.text } : u;
+    });
+  }
+
   return {
     utterances,
     duration,
@@ -263,5 +313,8 @@ export async function transcribeAssembly(audioPath, {
     diarizationFallback,
     // Модель, которая распознала запись на самом деле: по ней вызывающий видит уход на запасную.
     speechModel: t.speech_model_used || '',
+    // Язык записи: заданный или определённый AssemblyAI (language_code в ответе).
+    language: t.language_code || '',
+    replacements: replaced,
   };
 }

@@ -10,8 +10,9 @@
 //   • НИКАКОГО process.exit — только throw Error (решает вызывающий).
 //   • НИКАКОГО именования спикеров: ядро отдаёт «Speaker A/B/C» как есть.
 //     Переименование происходит позже (в CLI или через Telegram).
-//   • Зависимости только от стандартной библиотеки Node + global fetch + ./assembly.js.
-//     Ни chalk, ни ora, ни @inquirer — чтобы модуль вендорился копированием.
+//   • Зависимости только от стандартной библиотеки Node + global fetch + ./assembly.js
+//     (+ его ./http.js) + ./vocabulary.js. Ни chalk, ни ora, ни @inquirer — чтобы модуль
+//     вендорился копированием.
 //
 // Если какой-либо путь в этом файле ждёт ввода — это БАГ.
 // ─────────────────────────────────────────────────────────────────────────
@@ -21,6 +22,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir, platform } from 'os';
 import { join, extname, dirname } from 'path';
 import { transcribeAssembly, uploadAssembly } from './assembly.js';
+import {
+  ASSEMBLY_KEYTERMS, ASSEMBLY_REPLACEMENTS, ASSEMBLY_SPEECH_MODELS, compileReplacements, limitKeyterms,
+} from './vocabulary.js';
 
 // Форматы, которые AssemblyAI/ffmpeg-апстрим принимают как аудио напрямую —
 // для них конвертация в opus не нужна.
@@ -115,13 +119,15 @@ export function convertToOpus(input, outDir, { hq = false } = {}) {
  * транскрипта оставался единственный таймстамп.
  * Метка спикера не печатается, если спикер один и имени для него не задано —
  * различать в таком транскрипте нечего; формат блока тогда «**[ts]**».
+ * model (опц.) — модель, которая распознала запись (speech_model_used AssemblyAI):
+ * строка «> Модель: …» в шапке. Без model шапка прежняя.
  *
  * @param {{utterances:Array<{speaker:any,start:number,transcript:string}>,
  *          duration?:number, title?:string, speakerNames?:object,
- *          merge?:boolean, summary?:string}} arg
+ *          merge?:boolean, summary?:string, model?:string}} arg
  * @returns {string}
  */
-export function assembleMarkdown({ utterances = [], duration = 0, title = '', speakerNames = {}, merge = true, summary = '' } = {}) {
+export function assembleMarkdown({ utterances = [], duration = 0, title = '', speakerNames = {}, merge = true, summary = '', model = '' } = {}) {
   // Метку «Speaker A» печатаем, только если она что-то различает: спикеров
   // больше одного или спикеру задали имя. У монолога она — шум в каждом блоке.
   const distinct = new Set(utterances.map(u => u.speaker));
@@ -136,6 +142,7 @@ export function assembleMarkdown({ utterances = [], duration = 0, title = '', sp
     const m = Math.floor(s / 60); s %= 60;
     lines.push(`> Длительность: ${h ? h + ':' + String(m).padStart(2, '0') : m}:${String(s).padStart(2, '0')}`, '');
   }
+  if (model) lines.push(`> Модель: ${model}`, '');
 
   if (summary) lines.push('## Краткое содержание', '', summary.trim(), '');
 
@@ -210,14 +217,31 @@ export async function uploadForAssembly({
   }
 }
 
+// Русскую запись распознала запасная universal-2 вместо stt-3-7: ошибок примерно вдвое больше,
+// английскую речь она пересказывает по-русски. Язык — из ответа AssemblyAI или заданный.
+export const UNIVERSAL2_WARNING = 'Русскую запись распознала запасная модель universal-2, а не assemblyai-stt-3-7: '
+  + 'ошибок примерно вдвое больше, английская речь может быть пересказана по-русски.';
+
+export function isRussianOnUniversal2(speechModel, language) {
+  return /^universal-2/.test(speechModel || '') && /^ru/i.test(language || '');
+}
+
 /**
  * Низкоуровневый шаг: файл → реплики с диаризацией (AssemblyAI).
  * Конвертирует в opus при необходимости, заливает, диаризует, опрашивает статус.
  * Возвращает реплики с метками спикеров A/B/C. НЕ пишет файлов, НЕ форматирует Markdown.
  * Если detectLanguage=true, AssemblyAI сам определяет язык вместо явного language_code.
  *
+ * Встроенный словарь (vocabulary.js) — русский: модели [assemblyai-stt-3-7, universal-2],
+ * кириллические термины, замены. Он уходит, только когда язык ru или язык определяет AssemblyAI
+ * (определению тоже нужна stt-3-7, иначе русский уйдёт на universal-2); с явным другим языком
+ * встроенного нет — как в оркестраторе. null/undefined — встроенный по этому правилу, массив —
+ * ровно он при любом языке, [] — не слать / не применять. extraReplacements добавляются к тому,
+ * что получилось. Перенос обрывков от языка не зависит.
+ *
  * @returns {Promise<{utterances:Array, duration:number, speakers:number,
- *                    diarizationFallback:boolean}>}
+ *                    diarizationFallback:boolean, speechModel:string, language:string,
+ *                    replacements:number}>}
  */
 export async function transcribeToUtterances({
   input,
@@ -227,6 +251,11 @@ export async function transcribeToUtterances({
   diarization = true,
   speakersExpected = 0,
   apiKey = process.env.ASSEMBLYAI_API_KEY,
+  speechModels = null,
+  keyterms = null,
+  mergeFragments = true,
+  replacements = null,
+  extraReplacements = [],
   pollIntervalMs,
   pollTimeoutMs,
   uploadTimeoutMs,
@@ -239,27 +268,49 @@ export async function transcribeToUtterances({
   if (!uploadUrl && !existsSync(input)) throw new Error(`engine: файл не найден: ${input}`);
   if (!apiKey) throw new Error('engine: нужен ключ AssemblyAI (apiKey или ASSEMBLYAI_API_KEY)');
 
-  if (uploadUrl) {
-    log('диаризация');
-    const result = await transcribeAssembly(input, {
-      apiKey,
-      lang,
-      detectLanguage,
-      speakersExpected,
-      uploadUrl,
-      ...(pollIntervalMs != null ? { pollIntervalMs } : {}),
-      ...(pollTimeoutMs != null ? { pollTimeoutMs } : {}),
-      ...(submitTimeoutMs != null ? { submitTimeoutMs } : {}),
-      ...(retryAttempts != null ? { retryAttempts } : {}),
-      ...(retryBaseMs != null ? { retryBaseMs } : {}),
-      log,
-    });
+  const russian = detectLanguage || /^ru/i.test(lang || '');
+  const orBuiltIn = (value, builtIn) => (Array.isArray(value) ? value : russian ? builtIn : []);
+  const rules = [
+    ...orBuiltIn(replacements, ASSEMBLY_REPLACEMENTS),
+    ...(Array.isArray(extraReplacements) ? extraReplacements : []),
+  ];
+  compileReplacements(rules); // неверное правило — ошибка до конвертации и загрузки
+  const options = {
+    apiKey,
+    lang,
+    detectLanguage,
+    speakersExpected,
+    speechModels: orBuiltIn(speechModels, ASSEMBLY_SPEECH_MODELS),
+    keyterms: limitKeyterms(orBuiltIn(keyterms, ASSEMBLY_KEYTERMS)),
+    mergeFragments,
+    replacements: rules,
+    // Поллинг-ручки пробрасываем только если заданы — дефолты живут в assembly.js.
+    ...(pollIntervalMs != null ? { pollIntervalMs } : {}),
+    ...(pollTimeoutMs != null ? { pollTimeoutMs } : {}),
+    ...(uploadTimeoutMs != null ? { uploadTimeoutMs } : {}),
+    ...(submitTimeoutMs != null ? { submitTimeoutMs } : {}),
+    ...(retryAttempts != null ? { retryAttempts } : {}),
+    ...(retryBaseMs != null ? { retryBaseMs } : {}),
+    log,
+  };
+  const finish = (result) => {
+    if (isRussianOnUniversal2(result.speechModel, result.language || (detectLanguage ? '' : lang))) {
+      log(`внимание: ${UNIVERSAL2_WARNING}`);
+    }
     return {
       utterances: result.utterances,
       duration: result.duration,
       speakers: result.speakers,
       diarizationFallback: result.diarizationFallback,
+      speechModel: result.speechModel,
+      language: result.language,
+      replacements: result.replacements,
     };
+  };
+
+  if (uploadUrl) {
+    log('диаризация');
+    return finish(await transcribeAssembly(input, { ...options, uploadUrl }));
   }
 
   // Свой временный каталог под конвертацию; чистим в finally. Глобальные
@@ -273,26 +324,7 @@ export async function transcribeToUtterances({
       audioPath = convertToOpus(audioPath, tmp, { hq: diarization });
     }
     log('загрузка + диаризация');
-    const result = await transcribeAssembly(audioPath, {
-      apiKey,
-      lang,
-      detectLanguage,
-      speakersExpected,
-      // Поллинг-ручки пробрасываем только если заданы — дефолты живут в assembly.js.
-      ...(pollIntervalMs != null ? { pollIntervalMs } : {}),
-      ...(pollTimeoutMs != null ? { pollTimeoutMs } : {}),
-      ...(uploadTimeoutMs != null ? { uploadTimeoutMs } : {}),
-      ...(submitTimeoutMs != null ? { submitTimeoutMs } : {}),
-      ...(retryAttempts != null ? { retryAttempts } : {}),
-      ...(retryBaseMs != null ? { retryBaseMs } : {}),
-      log,
-    });
-    return {
-      utterances: result.utterances,
-      duration: result.duration,
-      speakers: result.speakers,
-      diarizationFallback: result.diarizationFallback,
-    };
+    return finish(await transcribeAssembly(audioPath, options));
   } finally {
     try { rmSync(tmp, { recursive: true, force: true }); } catch {}
   }
@@ -301,12 +333,16 @@ export async function transcribeToUtterances({
 /**
  * Высокоуровневый вход для сервиса: медиафайл → Markdown с диаризацией.
  * Чистая сигнатура: input (путь), опции, outputPath (путь). Без TUI/prompt/stdin.
+ * Модель, которая распознала запись, попадает в шапку строкой «> Модель: …».
  *
  * @param {{input:string, outputPath?:string, lang?:string, detectLanguage?:boolean, diarization?:boolean,
  *          speakersExpected?:number, apiKey?:string, title?:string, merge?:boolean,
+ *          speechModels?:string[], keyterms?:string[], mergeFragments?:boolean,
+ *          replacements?:Array<{from:string,to:string}>, extraReplacements?:Array<{from:string,to:string}>,
  *          pollIntervalMs?:number, pollTimeoutMs?:number, log?:(m:string)=>void}} arg
  * @returns {Promise<{outputPath:string, markdown:string, speakers:number,
- *                    duration:number, utterances:Array, diarizationFallback:boolean}>}
+ *                    duration:number, utterances:Array, diarizationFallback:boolean,
+ *                    speechModel:string, language:string, replacements:number}>}
  */
 export async function transcribeFile({
   input,
@@ -318,17 +354,24 @@ export async function transcribeFile({
   apiKey = process.env.ASSEMBLYAI_API_KEY,
   title = '',
   merge = true,
+  speechModels,
+  keyterms,
+  mergeFragments,
+  replacements,
+  extraReplacements,
   pollIntervalMs,
   pollTimeoutMs,
   log = () => {},
 } = {}) {
-  const { utterances, duration, speakers, diarizationFallback } = await transcribeToUtterances({
-    input, lang, detectLanguage, diarization, speakersExpected, apiKey, pollIntervalMs, pollTimeoutMs, log,
+  const result = await transcribeToUtterances({
+    input, lang, detectLanguage, diarization, speakersExpected, apiKey,
+    speechModels, keyterms, mergeFragments, replacements, extraReplacements, pollIntervalMs, pollTimeoutMs, log,
   });
-  const markdown = assembleMarkdown({ utterances, duration, title, merge });
+  const { utterances, duration, speechModel } = result;
+  const markdown = assembleMarkdown({ utterances, duration, title, merge, model: speechModel });
   if (outputPath) {
     mkdirSync(dirname(outputPath), { recursive: true });
     writeFileSync(outputPath, markdown, 'utf-8');
   }
-  return { outputPath: outputPath || '', markdown, speakers, duration, utterances, diarizationFallback };
+  return { outputPath: outputPath || '', markdown, ...result };
 }

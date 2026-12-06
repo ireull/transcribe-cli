@@ -7,7 +7,9 @@ import chalk from 'chalk';
 import ora from 'ora';
 import {
   DIRECT_AUDIO, MIME_MAP, convertToOpus, assembleMarkdown, transcribeToUtterances, uploadForAssembly,
+  isRussianOnUniversal2, UNIVERSAL2_WARNING,
 } from './engine.js';
+import { compileReplacements, limitKeyterms } from './vocabulary.js';
 import { fetchWithTimeout, withRetry } from './http.js';
 
 // Реэкспорт ядровых утилит — публичная поверхность transcribe.js не меняется
@@ -207,6 +209,7 @@ export function formatMarkdown(data, speakers, title = '', speakerNames = {}, me
       utterances: results.utterances,
       duration: data?.metadata?.duration || 0,
       title, speakerNames, merge, summary,
+      model: data?.metadata?.speechModel || '',
     });
   }
 
@@ -317,7 +320,12 @@ function noopSpinner() {
   return s;
 }
 
-export async function runTranscription(source, { speakers, lang, autoLang = false, numerals = true, merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, model = 'nova-3', apiKey, outputDir, onSpeakers, summarize, name = '', nameIsGeneric = false, quiet = false }) {
+// AssemblyAI: speechModels/keyterms/replacements/extraReplacements — переопределения из конфига;
+// undefined — встроенный словарь (vocabulary.js, только для русского — см. transcribeToUtterances).
+// Язык: language_detection уходит, только если включены и autoLang, и assemblyAutoLang (замер
+// 06.12.2026 — README). Авто в UI без assemblyAutoLang — русский: cfg.lang при включённом авто
+// в UI не меняется и мог остаться от прошлого явного выбора. Без авто — явный lang (флаг -l).
+export async function runTranscription(source, { speakers, lang, autoLang = false, numerals = true, merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, assemblyAutoLang = false, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, summarize, name = '', nameIsGeneric = false, quiet = false }) {
   const tmp = makeTmp();
   // Сигналы SIGINT/SIGTERM обрабатываются глобально в makeTmp — он почистит tmp
   // через activeTmpDirs, так что локальный handler больше не нужен.
@@ -326,6 +334,10 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
   const spinner = quiet ? noopSpinner() : ora({ text: chalk.cyan('Подготовка...'), spinner: 'dots' }).start();
 
   try {
+    // Правила замен проверяем до скачивания, конвертации и загрузки: неверное правило не должно
+    // стоить аплоада. Пакетный режим проверяет их один раз ещё раньше — при сборке опций (app.js).
+    if (provider === 'assembly') { compileReplacements(replacements); compileReplacements(extraReplacements); }
+
     let audioPath;
 
     if (isUrl(source)) {
@@ -372,16 +384,27 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
       // только при сабмите). Уточнять постфактум нельзя: это вторая платная транскрипция.
       spinner.text = chalk.cyan(numSpeakers > 0 ? `AssemblyAI (${numSpeakers} спикеров)...` : 'AssemblyAI (транскрипт + спикеры)...');
       spinner.start();
+      const assemblyLang = autoLang && !assemblyAutoLang ? 'ru' : lang;
+      if (Array.isArray(keyterms) && limitKeyterms(keyterms).length < keyterms.length && !quiet) {
+        console.log(chalk.yellow(`  Словарь: в запрос уйдёт ${limitKeyterms(keyterms).length} из ${keyterms.length} терминов — у AssemblyAI лимит 200 фраз до 6 слов, повторы и пустые выпадают.`));
+      }
       const result = await transcribeToUtterances({
-        uploadUrl, lang, detectLanguage: autoLang, diarization: true,
+        uploadUrl, lang: assemblyLang, detectLanguage: autoLang && assemblyAutoLang, diarization: true,
         speakersExpected: numSpeakers, apiKey: assemblyKey,
+        speechModels, keyterms, replacements, extraReplacements, pollIntervalMs,
         log: m => { spinner.text = chalk.cyan(`AssemblyAI: ${m}`); },
       });
-      spinner.succeed(`AssemblyAI: ${result.speakers} спикеров`);
+      spinner.succeed(`AssemblyAI: ${result.speakers} спикеров${result.speechModel ? `, модель ${result.speechModel}` : ''}`);
       if (result.diarizationFallback && !quiet) {
         console.log(chalk.yellow('  Диаризация не разделила реплики — таймстампы проставлены по абзацам, спикеры не размечены.'));
       }
-      raw = { metadata: { duration: result.duration }, results: { utterances: result.utterances } };
+      if (isRussianOnUniversal2(result.speechModel, result.language || assemblyLang) && !quiet) {
+        console.log(chalk.yellow(`  Внимание: ${UNIVERSAL2_WARNING}`));
+      }
+      if (result.replacements && !quiet) {
+        console.log(chalk.dim(`  Замены по словарю: ${result.replacements}`));
+      }
+      raw = { metadata: { duration: result.duration, speechModel: result.speechModel }, results: { utterances: result.utterances } };
     } else {
       if (!DIRECT_AUDIO.has(extname(audioPath).toLowerCase())) {
         spinner.text = chalk.cyan('Конвертирую аудио в opus...');

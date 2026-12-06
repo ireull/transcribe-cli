@@ -12,6 +12,7 @@ import { createShortcut, removeShortcut, shortcutExists } from './shortcut.js';
 import { runTranscription, isUrl, makeTmp, cleanTmp, formatTs, speakerLabel } from './transcribe.js';
 import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, formatSize, formatDate, recordingName, describeRoots, describeCounts, renameDriveFile, driveRenameTarget } from './gdrive.js';
 import { summarizeTranscript } from './summarize.js';
+import { compileReplacements } from './vocabulary.js';
 import { runUpgrade, checkForUpdate, getInstalledVersion, compareVersions } from './upgrade.js';
 
 // Ctrl+C внутри inquirer-промпта бросает ExitPromptError. Ловим его, чтобы
@@ -279,12 +280,44 @@ async function ensureProviderKey(cfg) {
   return { ok: true, apiKey: await ensureApiKey(cfg) };
 }
 
+// Неверное правило замены в конфиге бросает isConfigError — один раз здесь, до любой
+// конвертации и загрузки, а не на каждом файле пакета.
 function transcriptionOptionsFromConfig(cfg) {
-  const opts = optionsFromConfig(cfg);
+  const provider = cfg.provider || 'deepgram';
+  const opts = { ...optionsFromConfig(cfg), ...(provider === 'assembly' ? assemblyOptionsFromConfig(cfg) : {}) };
   opts.summarize = buildSummarizeCb(cfg);
-  opts.provider = cfg.provider || 'deepgram';
+  opts.provider = provider;
   opts.assemblyKey = cfg.assemblyKey;
   return opts;
+}
+
+// Переопределения AssemblyAI из конфига. Не массив (null по умолчанию) — undefined: встроенный
+// словарь из vocabulary.js, так обновление пакета приносит новый, а в конфиге не застывает старая
+// копия. [] — не слать/без замен, свой массив — вместо встроенного; assemblyExtraReplacements
+// добавляются к тому, что получилось.
+export function assemblyOptionsFromConfig(cfg) {
+  const list = v => (Array.isArray(v) ? v : undefined);
+  const opts = {
+    speechModels: list(cfg.assemblySpeechModels),
+    keyterms: list(cfg.assemblyKeyterms),
+    replacements: list(cfg.assemblyReplacements),
+    extraReplacements: list(cfg.assemblyExtraReplacements) || [],
+    assemblyAutoLang: cfg.assemblyAutoLang === true,
+  };
+  try {
+    compileReplacements(opts.replacements);
+    compileReplacements(opts.extraReplacements);
+  } catch (e) {
+    throw Object.assign(new Error(`Конфиг ${CONFIG_PATH}: ${e.message}`), { isConfigError: true });
+  }
+  return opts;
+}
+
+// Язык для сводок. У AssemblyAI автоопределение отдельное (assemblyAutoLang): при авто в UI без
+// него запись уходит на русском (runTranscription), это и показываем.
+export function languageLabel({ autoLang, lang, provider, assemblyAutoLang }) {
+  if (!autoLang) return lang || 'ru';
+  return provider === 'assembly' && !assemblyAutoLang ? 'ru (у AssemblyAI авто выкл., см. README)' : 'авто';
 }
 
 // ─── Опции ──────────────────────────────────────────────────────────
@@ -310,6 +343,17 @@ export function quickModeMerge(args, cfg) {
   return args.includes('--no-merge') ? false : optionsFromConfig(cfg).merge;
 }
 
+// Язык в быстром режиме. Флаг -l — явный язык у любого провайдера. Без флага Deepgram берёт
+// язык из конфига, а AssemblyAI следует Настройкам, как в меню: при авто — русский или
+// автоопределение (assemblyAutoLang), устаревший cfg.lang не используется (runTranscription).
+export function quickModeLanguage(args, cfg) {
+  const flag = getFlag(args, '-l') || getFlag(args, '--lang');
+  return {
+    lang: flag || cfg.lang || 'ru',
+    autoLang: !flag && (cfg.provider || 'deepgram') === 'assembly' && cfg.autoLang !== false,
+  };
+}
+
 // Однострочная сводка активных опций — печатается перед запуском, чтобы было
 // видно, с чем пойдёт транскрипция, без лишнего промпта.
 function optionsSummary(opts) {
@@ -317,7 +361,7 @@ function optionsSummary(opts) {
     opts.speakers ? 'спикеры' : 'без спикеров',
     opts.merge ? 'склейка' : 'без склейки',
     opts.numerals ? 'числа цифрами' : 'числа словами',
-    opts.autoLang ? 'язык: авто' : `язык: ${opts.lang}`,
+    `язык: ${languageLabel(opts)}`,
   ].join(' · ');
 }
 
@@ -360,7 +404,9 @@ async function editTranscriptionOptions(cfg) {
   cfg.speakers = speakers; cfg.mergeUtterances = merge; cfg.numerals = numerals;
   cfg.autoLang = autoLang; cfg.lang = lang;
   saveConfig(cfg);
-  console.log(chalk.green(`  Сохранено: ${optionsSummary(optionsFromConfig(cfg))}`));
+  console.log(chalk.green(`  Сохранено: ${optionsSummary({
+    ...optionsFromConfig(cfg), provider: cfg.provider, assemblyAutoLang: cfg.assemblyAutoLang === true,
+  })}`));
 }
 
 async function askOutputDir(cfg, defaultDir, label = 'Рядом с файлом') {
@@ -850,7 +896,7 @@ async function editSettings(cfg) {
     console.log(chalk.cyan('  ┌─ Окружение ─────────────────────'));
     console.log(chalk.cyan('  │') + ` API-ключ Deepgram:  ${key ? chalk.green('✓')+' '+masked : chalk.red('✗ не задан')}`);
     console.log(chalk.cyan('  │') + ` Провайдер:  ${cfg.provider === 'assembly' ? 'AssemblyAI'+(cfg.assemblyKey?'':chalk.red(' (нет ключа!)')) : 'Deepgram'}`);
-    console.log(chalk.cyan('  │') + ` Язык:      ${cfg.autoLang!==false?'авто':(cfg.lang||'ru')}`);
+    console.log(chalk.cyan('  │') + ` Язык:      ${languageLabel({ ...optionsFromConfig(cfg), provider: cfg.provider, assemblyAutoLang: cfg.assemblyAutoLang === true })}`);
     console.log(chalk.cyan('  │') + ` Спикеры:   ${cfg.speakers!==false?'да':'нет'}`);
     console.log(chalk.cyan('  │') + ` Склейка реплик: ${cfg.mergeUtterances!==false?'да':'нет'}`);
     console.log(chalk.cyan('  │') + ` Числа цифрами:  ${cfg.numerals!==false?'да':'нет'}`);
@@ -929,7 +975,10 @@ async function interactiveMenu() {
       }
       // Ctrl+C на любом шаге под-флоу — не выход, а возврат в меню.
       if (isExitPrompt(e)) { console.log(chalk.dim('\n  ↩ Назад в меню')); continue; }
-      throw e;
+      // Неверное правило замены в конфиге — сообщаем до любой конвертации и загрузки.
+      if (!e.isConfigError) throw e;
+      console.log(chalk.red(`  ${e.message}`));
+      produced = null;
     }
 
     // Успех (результат был, пользователь уже взаимодействовал с меню «Результат») —
@@ -963,7 +1012,7 @@ export async function cli() {
     console.log(chalk.dim(`  ✨ Доступно обновление ${cfg.updateLatestSeen} — transcribe upgrade`));
   }
 
-  const lang = getFlag(args, '-l') || getFlag(args, '--lang') || cfg.lang || 'ru';
+  const { lang, autoLang } = quickModeLanguage(args, cfg);
   const speakers = args.includes('--no-speakers') ? false
     : (args.includes('-s') || args.includes('--speakers') || (cfg.speakers ?? true));
   // Подсказка числа спикеров: в быстром режиме спросить негде, поэтому флагом.
@@ -974,7 +1023,15 @@ export async function cli() {
   const merge = quickModeMerge(args, cfg);
   const outputDir = getFlag(args, '-o') || getFlag(args, '--output-dir') || (isUrl(source) ? process.cwd() : dirname(resolve(source)));
 
-  const opts = transcriptionOptionsFromConfig(cfg);
+  let opts;
+  try {
+    opts = transcriptionOptionsFromConfig(cfg);
+  } catch (e) {
+    if (!e.isConfigError) throw e;
+    console.log(chalk.red(e.message));
+    process.exitCode = 1;
+    return;
+  }
   const apiKey = opts.provider === 'assembly'
     ? ''
     : (getFlag(args, '--api-key') || cfg.apiKey || process.env.DEEPGRAM_API_KEY || '');
@@ -997,7 +1054,7 @@ export async function cli() {
       numSpeakers,
       merge,
       lang,
-      autoLang: false,                       // быстрый режим — язык явный (флаг/конфиг)
+      autoLang,                              // см. quickModeLanguage
       apiKey,
       outputDir,
     });

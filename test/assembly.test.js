@@ -4,8 +4,9 @@ import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { transcribeAssembly, uploadAssembly, isDiarizationCollapsed } from '../assembly.js';
-import { transcribeToUtterances } from '../engine.js';
+import { transcribeAssembly, uploadAssembly, isDiarizationCollapsed, attachFragments } from '../assembly.js';
+import { transcribeToUtterances, transcribeFile, isRussianOnUniversal2, UNIVERSAL2_WARNING } from '../engine.js';
+import { ASSEMBLY_KEYTERMS, ASSEMBLY_REPLACEMENTS } from '../vocabulary.js';
 
 // Поллинг AssemblyAI: дедлайн, r.ok, ретраи транзиентных сбоев БЕЗ пересабмита
 // job (job биллится — перезаливка = двойной счёт). Всё на фейковом fetch.
@@ -77,9 +78,11 @@ function fakeApi(script = {}) {
     return res(200, {
       status: 'completed',
       audio_duration: 10,
+      // Текст как у настоящего ответа (format_text по умолчанию): с заглавной и со знаком на
+      // конце. Иначе «привет» перед «здравствуйте» — обрывок, и engine влил бы его в чужую фразу.
       utterances: [
-        { speaker: 'A', start: 0, end: 2000, text: 'привет' },
-        { speaker: 'B', start: 2000, end: 4000, text: 'здравствуйте' },
+        { speaker: 'A', start: 0, end: 2000, text: 'Привет.' },
+        { speaker: 'B', start: 2000, end: 4000, text: 'Здравствуйте.' },
       ],
     });
   };
@@ -417,5 +420,197 @@ test('нормальный диалог: diarizationFallback=false доходи�
   fakeApi();
   const r = await transcribeToUtterances({ uploadUrl: 'https://u', apiKey: 'k', pollIntervalMs: 1 });
   assert.equal(r.diarizationFallback, false);
+  assert.equal(r.speakers, 2);
+});
+
+// ─── Обрывки, замены, модели и словарь по умолчанию ─────────────────────
+
+const U = (speaker, start, transcript) => ({ speaker, start, end: start + 1, transcript });
+
+test('attachFragments: обрывок без знака перед чужой фразой со строчной уходит в неё', () => {
+  const out = attachFragments([U('A', 0, 'Да, ну.'), U('B', 5, 'Если'), U('A', 6, 'всё будет cool, то да.')]);
+  assert.deepEqual(out, [U('A', 0, 'Да, ну.'), { speaker: 'A', start: 5, end: 7, transcript: 'Если всё будет cool, то да.' }]);
+});
+
+test('attachFragments: обрывок перед обрывком («Мы нашли» / «себе» / «новую Катю, которую…»)', () => {
+  const out = attachFragments([U('B', 17, 'Мы нашли'), U('A', 18, 'себе'), U('B', 18.5, 'новую Катю, которую давно искали.')]);
+  // «себе» ушло к B; «Мы нашли» — тот же спикер B, склеит assembleMarkdown.
+  assert.deepEqual(out.map(u => [u.speaker, u.transcript]), [['B', 'Мы нашли'], ['B', 'себе новую Катю, которую давно искали.']]);
+});
+
+test('attachFragments: без каскада — короткая реплика обрывок не принимает', () => {
+  const chain = [U('A', 0, 'Ну'), U('B', 1, 'да'), U('A', 2, 'нет'), U('B', 3, 'конечно.')];
+  assert.deepEqual(attachFragments(chain), chain);
+  const short = [U('A', 0, 'Если'), U('B', 1, 'всё будет cool.')]; // три слова — не больше порога
+  assert.deepEqual(attachFragments(short), short);
+});
+
+test('attachFragments: знак на конце (и перед кавычкой/скобкой), свой спикер, не строчная — не трогаем', () => {
+  const long = 'вот так мы и живём';
+  const cases = [
+    [U('A', 0, 'Да.'), U('B', 1, long)],
+    [U('A', 0, '«Да.»'), U('B', 1, long)],
+    [U('A', 0, 'Правда?"'), U('B', 1, long)],
+    [U('A', 0, '(ну да…)'), U('B', 1, long)],
+    [U('A', 0, 'ну'), U('A', 1, long)],
+    [U('A', 0, 'ну'), U('B', 1, 'Вот так мы и живём')],
+    [U('A', 0, 'ну'), U('B', 1, '5 минут и всё готово')],
+    [U('A', 0, 'ну'), U('B', 1, '«вот» так мы и живём')],
+    [U('A', 0, 'раз два три четыре'), U('B', 1, long)],
+    [U('A', 0, ''), U('B', 1, long)],
+  ];
+  for (const utts of cases) assert.deepEqual(attachFragments(utts), utts, utts[0].transcript + ' / ' + utts[1].transcript);
+  assert.deepEqual(attachFragments([]), []);
+});
+
+const FRAGMENTED = {
+  status: 'completed', audio_duration: 9, language_code: 'ru',
+  utterances: [
+    { speaker: 'A', start: 0, end: 900, text: 'Если' },
+    { speaker: 'B', start: 900, end: 3000, text: 'хармози прав во всём, как обычно.' },
+  ],
+};
+
+test('transcribeAssembly: без mergeFragments/replacements текст как раньше (обратная совместимость)', async () => {
+  fakeApi([() => res(200, FRAGMENTED)]);
+  const r = await transcribeAssembly(audio, OPTS);
+  assert.deepEqual(r.utterances.map(u => u.transcript), ['Если', 'хармози прав во всём, как обычно.']);
+  assert.equal(r.replacements, 0);
+  assert.equal(r.language, 'ru');
+});
+
+test('transcribeAssembly: mergeFragments и replacements применяются к репликам', async () => {
+  fakeApi([() => res(200, { ...FRAGMENTED, language_code: undefined })]);
+  const r = await transcribeAssembly(audio, { ...OPTS, mergeFragments: true, replacements: ASSEMBLY_REPLACEMENTS });
+  assert.deepEqual(r.utterances, [{ speaker: 'B', start: 0, end: 3, transcript: 'Если Хормози прав во всём, как обычно.' }]);
+  assert.equal(r.speakers, 1);
+  assert.equal(r.replacements, 1);
+  assert.equal(r.language, '');
+});
+
+test('transcribeAssembly: неверное правило замены падает до загрузки аудио', async () => {
+  const calls = fakeApi();
+  await assert.rejects(transcribeAssembly(audio, { ...OPTS, replacements: [{ from: '(', to: 'x' }] }), /неверное регулярное выражение/);
+  assert.equal(calls.upload, 0);
+  assert.equal(calls.submit, 0);
+});
+
+const IN_LINKEDIN = {
+  status: 'completed', audio_duration: 9, speech_model_used: 'assemblyai-stt-3-7', language_code: 'ru',
+  utterances: [
+    { speaker: 'A', start: 0, end: 900, text: 'Мы в' },
+    { speaker: 'B', start: 900, end: 3000, text: 'линкедыне сидим целыми днями.' },
+  ],
+};
+const ENGINE = { uploadUrl: 'https://u', apiKey: 'k', pollIntervalMs: 1 };
+
+test('engine transcribeToUtterances: по умолчанию stt-3-7 + словарь, явный ru, обрывки и замены', async () => {
+  const calls = fakeApi([() => res(200, IN_LINKEDIN)]);
+  const r = await transcribeToUtterances(ENGINE);
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
+  assert.equal(calls.submitBody.language_code, 'ru');
+  assert.ok(!('language_detection' in calls.submitBody));
+  assert.deepEqual(r.utterances.map(u => [u.speaker, u.transcript]), [['B', 'Мы в LinkedIn сидим целыми днями.']]);
+  assert.equal(r.speechModel, 'assemblyai-stt-3-7');
+  assert.equal(r.language, 'ru');
+  assert.equal(r.replacements, 1);
+});
+
+test('engine transcribeToUtterances: null — тоже встроенный словарь, а не модели аккаунта', async () => {
+  const calls = fakeApi([() => res(200, IN_LINKEDIN)]);
+  const r = await transcribeToUtterances({ ...ENGINE, speechModels: null, keyterms: null, replacements: null });
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
+  assert.equal(r.replacements, 1);
+});
+
+test('engine transcribeToUtterances: явный другой язык — без встроенного словаря, обрывки остаются', async () => {
+  const calls = fakeApi([() => res(200, { ...IN_LINKEDIN, language_code: 'en' })]);
+  const r = await transcribeToUtterances({ ...ENGINE, lang: 'en' });
+  assert.equal(calls.submitBody.language_code, 'en');
+  assert.ok(!('speech_models' in calls.submitBody));
+  assert.ok(!('keyterms_prompt' in calls.submitBody));
+  assert.deepEqual(r.utterances.map(u => u.transcript), ['Мы в линкедыне сидим целыми днями.']);
+  assert.equal(r.replacements, 0);
+});
+
+test('engine transcribeToUtterances: автоопределение — встроенный словарь (нужна stt-3-7)', async () => {
+  const calls = fakeApi([() => res(200, IN_LINKEDIN)]);
+  await transcribeToUtterances({ ...ENGINE, lang: 'en', detectLanguage: true });
+  assert.equal(calls.submitBody.language_detection, true);
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
+});
+
+test('engine transcribeToUtterances: заданное явно уходит при любом языке, extra — поверх', async () => {
+  const calls = fakeApi([() => res(200, IN_LINKEDIN)]);
+  const r = await transcribeToUtterances({
+    ...ENGINE, lang: 'en', speechModels: ['assemblyai-stt-3-7'], keyterms: ['GitHub'],
+    replacements: [{ from: 'сидим', to: 'торчим' }], extraReplacements: [{ from: 'днями', to: 'сутками' }],
+  });
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7']);
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ['GitHub']);
+  // Свой список заменил встроенный («линкедыне» не тронут), extra добавились.
+  assert.deepEqual(r.utterances.map(u => u.transcript), ['Мы в линкедыне торчим целыми сутками.']);
+  assert.equal(r.replacements, 2);
+});
+
+test('engine transcribeToUtterances: [] — модели и словарь не слать, обрывки и замены выключаются', async () => {
+  const calls = fakeApi([() => res(200, IN_LINKEDIN)]);
+  const r = await transcribeToUtterances({
+    ...ENGINE, speechModels: [], keyterms: [], mergeFragments: false, replacements: [],
+  });
+  assert.ok(!('speech_models' in calls.submitBody));
+  assert.ok(!('keyterms_prompt' in calls.submitBody));
+  assert.deepEqual(r.utterances.map(u => u.transcript), ['Мы в', 'линкедыне сидим целыми днями.']);
+});
+
+test('engine transcribeToUtterances: свой словарь режется по лимитам AssemblyAI', async () => {
+  const calls = fakeApi();
+  const own = [...Array.from({ length: 205 }, (_, i) => `t${i}`), 'раз два три четыре пять шесть семь'];
+  await transcribeToUtterances({ ...ENGINE, keyterms: own, speechModels: ['assemblyai-stt-3-7'] });
+  assert.equal(calls.submitBody.keyterms_prompt.length, 200);
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7']);
+});
+
+test('engine transcribeToUtterances: неверное правило — ошибка до загрузки, по файлу тоже', async () => {
+  const calls = fakeApi();
+  await assert.rejects(
+    transcribeToUtterances({ input: audio, apiKey: 'k', pollIntervalMs: 1, extraReplacements: [{ from: 'клод' }] }),
+    /Замена «клод»: нужна строка to/,
+  );
+  assert.equal(calls.upload, 0);
+  assert.equal(calls.submit, 0);
+});
+
+test('engine: русская запись на universal-2 — предупреждение в журнал', async () => {
+  fakeApi([() => res(200, {
+    status: 'completed', audio_duration: 4, speech_model_used: 'universal-2', language_code: 'ru',
+    utterances: [{ speaker: 'A', start: 0, end: 2000, text: 'Привет.' }],
+  })]);
+  const logs = [];
+  const r = await transcribeToUtterances({ uploadUrl: 'https://u', apiKey: 'k', pollIntervalMs: 1, log: m => logs.push(m) });
+  assert.equal(r.speechModel, 'universal-2');
+  assert.ok(logs.includes(`внимание: ${UNIVERSAL2_WARNING}`));
+});
+
+test('isRussianOnUniversal2: только русский на universal-2', () => {
+  assert.equal(isRussianOnUniversal2('universal-2', 'ru'), true);
+  assert.equal(isRussianOnUniversal2('universal-2', 'ru_RU'), true);
+  assert.equal(isRussianOnUniversal2('assemblyai-stt-3-7', 'ru'), false);
+  assert.equal(isRussianOnUniversal2('universal-2', 'en'), false);
+  assert.equal(isRussianOnUniversal2('', 'ru'), false);
+  assert.equal(isRussianOnUniversal2(undefined, undefined), false);
+});
+
+test('engine transcribeFile: модель в шапке после длительности, поля результата', async () => {
+  fakeApi([() => res(200, {
+    status: 'completed', audio_duration: 65, speech_model_used: 'assemblyai-stt-3-7', language_code: 'ru',
+    utterances: [{ speaker: 'A', start: 0, end: 2000, text: 'Привет.' }, { speaker: 'B', start: 2000, end: 4000, text: 'Здравствуйте.' }],
+  })]);
+  const r = await transcribeFile({ input: audio, apiKey: 'k', title: 'Созвон', pollIntervalMs: 1 });
+  assert.ok(r.markdown.startsWith('# Созвон\n\n> Длительность: 1:05\n\n> Модель: assemblyai-stt-3-7\n\n**Speaker A** [00:00]\nПривет.\n'));
+  assert.equal(r.speechModel, 'assemblyai-stt-3-7');
   assert.equal(r.speakers, 2);
 });

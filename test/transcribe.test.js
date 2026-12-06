@@ -8,6 +8,8 @@ import {
   formatMarkdown, buildDeepgramParams, opusEncodeArgs,
   runTranscription, callDeepgram,
 } from '../transcribe.js';
+import { assembleMarkdown } from '../engine.js';
+import { ASSEMBLY_KEYTERMS } from '../vocabulary.js';
 
 test('formatTs: mm:ss и h:mm:ss', () => {
   assert.equal(formatTs(0), '00:00');
@@ -427,4 +429,112 @@ test('formatMarkdown: диалог — склейка по спикеру раб
   const md = formatMarkdown(utterData, true, '', {}, true);
   assert.match(md, /\*\*Speaker 1\*\* \[00:00\]\nПривет\. Как дела\?/);
   assert.equal((md.match(/^\*\*Speaker/gm) || []).length, 3);
+});
+
+// ─── AssemblyAI: модель в шапке, словарь, язык ──────────────────────────
+
+test('assembleMarkdown: шапка без model байт в байт прежняя, model — строкой после длительности', () => {
+  assert.equal(assembleMarkdown({ title: 'Созвон', duration: 65 }), '# Созвон\n\n> Длительность: 1:05\n');
+  assert.equal(assembleMarkdown({ title: 'Созвон', duration: 65, model: '' }), '# Созвон\n\n> Длительность: 1:05\n');
+  assert.equal(
+    assembleMarkdown({ title: 'Созвон', duration: 65, model: 'assemblyai-stt-3-7' }),
+    '# Созвон\n\n> Длительность: 1:05\n\n> Модель: assemblyai-stt-3-7\n',
+  );
+});
+
+// Фейковый AssemblyAI для runTranscription: upload → submit → один опрос с готовым ответом.
+function fakeAssembly(done) {
+  const calls = { submitBody: null, fetches: 0 };
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.fetches++;
+    await drainBody(opts.body);
+    if (url.endsWith('/upload')) return httpResp(200, { upload_url: 'https://u' });
+    if (url.endsWith('/transcript') && opts.method === 'POST') {
+      calls.submitBody = JSON.parse(opts.body);
+      return httpResp(200, { id: 'job1' });
+    }
+    return httpResp(200, { status: 'completed', ...done });
+  };
+  return calls;
+}
+
+async function runAssembly(done, opts = {}) {
+  const orig = globalThis.fetch;
+  const origLog = console.log;
+  const dir = mkdtempSync(join(tmpdir(), 'tx-run-aai-'));
+  const audio = join(dir, 'a.opus');
+  writeFileSync(audio, 'audio');
+  const printed = [];
+  try {
+    const calls = fakeAssembly(done);
+    if (opts.quiet === false) console.log = (...a) => printed.push(a.join(' '));
+    const out = await runTranscription(audio, {
+      provider: 'assembly', assemblyKey: 'k', lang: 'ru', autoLang: true, outputDir: dir, quiet: true,
+      pollIntervalMs: 1, ...opts,
+    });
+    return { calls, out, md: out ? readFileSync(out, 'utf-8') : '', printed };
+  } finally {
+    console.log = origLog;
+    globalThis.fetch = orig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const DIALOG = {
+  audio_duration: 65, speech_model_used: 'assemblyai-stt-3-7', language_code: 'ru',
+  utterances: [
+    { speaker: 'A', start: 0, end: 2000, text: 'Ну что, как там клод?' },
+    { speaker: 'B', start: 2000, end: 2500, text: 'Да в' },
+    { speaker: 'A', start: 2500, end: 5000, text: 'офер-студио всё есть, проверь.' },
+  ],
+};
+
+test('runTranscription: AssemblyAI — stt-3-7 и словарь по умолчанию, при авто в UI — русский', async () => {
+  const { calls, md } = await runAssembly(DIALOG);
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
+  assert.equal(calls.submitBody.language_code, 'ru');
+  assert.ok(!('language_detection' in calls.submitBody));
+  // Модель в шапке; обрывок «Да в» ушёл к фразе A (спикер остался один — метка не печатается),
+  // замены применены.
+  assert.match(md, /^# a\n\n> Длительность: 1:05\n\n> Модель: assemblyai-stt-3-7\n\n/);
+  assert.match(md, /\*\*\[00:00\]\*\*\nНу что, как там Claude\? Да в Offer Studio всё есть, проверь\.\n/);
+  assert.ok(!md.includes('Speaker B'));
+});
+
+test('runTranscription: AssemblyAI — авто в UI и старый cfg.lang=en: всё равно русский', async () => {
+  const { calls } = await runAssembly(DIALOG, { lang: 'en' });
+  assert.equal(calls.submitBody.language_code, 'ru');
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
+});
+
+test('runTranscription: AssemblyAI — assemblyAutoLang включает language_detection, переопределения из конфига', async () => {
+  const { calls } = await runAssembly(DIALOG, {
+    assemblyAutoLang: true, speechModels: [], keyterms: ['собес'], replacements: [],
+  });
+  assert.equal(calls.submitBody.language_detection, true);
+  assert.ok(!('language_code' in calls.submitBody));
+  assert.ok(!('speech_models' in calls.submitBody));
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ['собес']);
+  // Явный язык (быстрый режим, autoLang=false) сильнее assemblyAutoLang; встроенного словаря
+  // для английского нет.
+  const explicit = await runAssembly(DIALOG, { assemblyAutoLang: true, autoLang: false, lang: 'en' });
+  assert.equal(explicit.calls.submitBody.language_code, 'en');
+  assert.ok(!('language_detection' in explicit.calls.submitBody));
+  assert.ok(!('speech_models' in explicit.calls.submitBody));
+  assert.ok(!('keyterms_prompt' in explicit.calls.submitBody));
+});
+
+test('runTranscription: неверное правило замены — ошибка до конвертации и загрузки', async () => {
+  const { calls, out } = await runAssembly(DIALOG, { extraReplacements: [{ from: 'клод' }] });
+  assert.equal(out, null);
+  assert.equal(calls.fetches, 0);
+});
+
+test('runTranscription: русская запись на universal-2 — предупреждение в консоли', async () => {
+  const { md, printed } = await runAssembly({ ...DIALOG, speech_model_used: 'universal-2' }, { quiet: false });
+  assert.match(md, /> Модель: universal-2\n/);
+  assert.ok(printed.some(l => l.includes('запасная модель universal-2')), printed.join('\n'));
+  const ok = await runAssembly(DIALOG, { quiet: false });
+  assert.ok(!ok.printed.some(l => l.includes('universal-2')));
 });
