@@ -6,37 +6,26 @@ import {
 } from '../app.js';
 import { parseArgs } from '../args.js';
 
-// Опции перед запуском больше не спрашиваются — runTranscription получает их
-// из конфига через optionsFromConfig. Семантика: отсутствие ключа = вкл
-// (только явный false выключает), язык по умолчанию ru.
+// Опции перед запуском не спрашиваются — runTranscription получает их из конфига через
+// optionsFromConfig. Семантика: отсутствие ключа = вкл (только явный false выключает),
+// язык по умолчанию ru.
 
-test('optionsFromConfig: пустой конфиг → все опции включены, язык ru', () => {
-  assert.deepEqual(optionsFromConfig({}), {
-    speakers: true,
-    merge: true,
-    numerals: true,
-    autoLang: true,
-    lang: 'ru',
-  });
+test('optionsFromConfig: пустой конфиг → спикеры и склейка включены, язык ru', () => {
+  assert.deepEqual(optionsFromConfig({}), { speakers: true, merge: true, lang: 'ru' });
 });
 
-test('optionsFromConfig: явный false выключает каждую опцию', () => {
-  const opts = optionsFromConfig({
-    speakers: false,
-    mergeUtterances: false,
-    numerals: false,
-    autoLang: false,
-  });
-  assert.equal(opts.speakers, false);
-  assert.equal(opts.merge, false);
-  assert.equal(opts.numerals, false);
-  assert.equal(opts.autoLang, false);
+test('optionsFromConfig: явный false выключает опцию, язык берётся из конфига', () => {
+  assert.deepEqual(
+    optionsFromConfig({ speakers: false, mergeUtterances: false, lang: 'auto' }),
+    { speakers: false, merge: false, lang: 'auto' },
+  );
 });
 
-test('optionsFromConfig: язык берётся из конфига при выключенном авто', () => {
-  const opts = optionsFromConfig({ autoLang: false, lang: 'en' });
-  assert.equal(opts.autoLang, false);
-  assert.equal(opts.lang, 'en');
+// Конфиг правят и руками: «Auto» вместо «auto» ушло бы провайдеру кодом языка и уронило запрос.
+test('optionsFromConfig: auto в любом регистре — автоопределение', () => {
+  assert.equal(optionsFromConfig({ lang: 'Auto' }).lang, 'auto');
+  assert.equal(optionsFromConfig({ lang: 'AUTO' }).lang, 'auto');
+  assert.equal(optionsFromConfig({ lang: 'en-US' }).lang, 'en-US');
 });
 
 test('optionsFromConfig: не-boolean мусор не выключает опции (truthy ≠ false)', () => {
@@ -49,14 +38,13 @@ test('optionsFromConfig: не-boolean мусор не выключает опц�
 // Третий аргумент — окружение: ключи из переменных среды, тест реальное не читает.
 
 const quick = (flags, cfg = {}, env = {}) => quickModeOptions(parseArgs(['rec.mp3', ...flags]).flags, cfg, env);
-const language = (flags, cfg) => { const { lang, autoLang } = quick(flags, cfg); return { lang, autoLang }; };
 
 test('quickModeOptions: без флагов — опции из конфига', () => {
-  const o = quick([], { speakers: false, mergeUtterances: false, numerals: false, apiKey: 'dg' });
+  const o = quick([], { speakers: false, mergeUtterances: false, lang: 'en', apiKey: 'dg' });
   assert.equal(o.provider, 'deepgram');
   assert.equal(o.speakers, false);
   assert.equal(o.merge, false);
-  assert.equal(o.numerals, false);
+  assert.equal(o.lang, 'en');
   assert.equal(o.numSpeakers, 0);
   assert.equal(o.apiKey, 'dg');
 });
@@ -79,24 +67,16 @@ test('quickModeOptions: --rename включает разделение спик�
   assert.equal(quick([], { speakers: false }).speakers, false);
 });
 
-test('quickModeOptions: -l явный у всех; без флага AssemblyAI при авто не берёт устаревший cfg.lang', () => {
-  const stale = { provider: 'assembly', autoLang: true, lang: 'en' };
-  assert.deepEqual(language([], stale), { lang: 'en', autoLang: true }); // runTranscription → ru
-  assert.deepEqual(language(['-l', 'de'], stale), { lang: 'de', autoLang: false });
-  assert.deepEqual(language(['--lang', 'de'], stale), { lang: 'de', autoLang: false });
-  assert.deepEqual(language([], { ...stale, autoLang: false }), { lang: 'en', autoLang: false });
-  // Deepgram — как раньше: язык из конфига, явный.
-  assert.deepEqual(language([], { autoLang: true, lang: 'en' }), { lang: 'en', autoLang: false });
-  assert.deepEqual(language([], {}), { lang: 'ru', autoLang: false });
-});
-
-// Явный `-l auto` — просьба определить язык: у AssemblyAI она включает и его отдельное
-// автоопределение (assemblyAutoLang), иначе запись молча ушла бы на русском.
-test('quickModeOptions: -l auto включает автоопределение у обоих провайдеров', () => {
-  assert.equal(quick(['-l', 'auto'], { autoLang: false, lang: 'en' }).autoLang, true);
-  const aai = quick(['-l', 'auto'], { provider: 'assembly', autoLang: false, assemblyAutoLang: false });
-  assert.equal(aai.autoLang, true);
-  assert.equal(aai.assemblyAutoLang, true);
+// Язык — одна настройка: из неё он берётся и в меню, и при запуске без меню, у обоих провайдеров.
+// Раньше тот же файл уходил в Deepgram с автоопределением из меню и с явным русским без меню.
+test('quickModeOptions: язык из настроек у обоих провайдеров, флаг -l важнее', () => {
+  assert.equal(quick([]).lang, 'ru');
+  assert.equal(quick([], { lang: 'auto' }).lang, 'auto');
+  assert.equal(quick([], { provider: 'assembly', lang: 'auto' }).lang, 'auto');
+  assert.equal(quick([], { provider: 'assembly', lang: 'en' }).lang, 'en');
+  assert.equal(quick(['-l', 'de'], { lang: 'auto' }).lang, 'de');
+  assert.equal(quick(['--lang', 'auto'], { lang: 'en' }).lang, 'auto');
+  assert.equal(quick(['-p', 'assembly', '-l', 'en'], { lang: 'ru' }).lang, 'en');
 });
 
 test('quickModeOptions: -p меняет провайдера на один запуск вместе с его опциями и ключом', () => {
@@ -104,7 +84,6 @@ test('quickModeOptions: -p меняет провайдера на один за�
   assert.equal(o.provider, 'assembly');
   assert.equal(o.assemblyKey, 'aai');
   assert.deepEqual(o.keyterms, ['собес']); // опции AssemblyAI из конфига подтянулись
-  assert.equal(o.autoLang, true);          // язык — по правилу AssemblyAI, а не Deepgram
   const back = quick(['-p', 'deepgram'], { provider: 'assembly', apiKey: 'dg', assemblyKey: 'aai' });
   assert.equal(back.provider, 'deepgram');
   assert.equal(back.apiKey, 'dg');
@@ -130,56 +109,47 @@ test('quickModeOptions: --model — модель Deepgram или список м
   assert.equal(aai.model, undefined);
 });
 
-test('quickModeOptions: --summary / --no-summary важнее настройки, без ключа Gemini саммари нет', () => {
-  const on = { summaryEnabled: true, geminiKey: 'g' };
-  assert.equal(typeof quick([], on).summarize, 'function');
-  assert.equal(quick(['--no-summary'], on).summarize, undefined);
-  assert.equal(typeof quick(['--summary'], { summaryEnabled: false, geminiKey: 'g' }).summarize, 'function');
-  assert.equal(quick(['--summary'], { summaryEnabled: false, geminiKey: '' }).summarize, undefined);
-});
-
 test('quickModeOptions: неверное правило замены в конфиге — isConfigError, как в меню', () => {
   assert.throws(
-    () => quick(['-p', 'assembly'], { assemblyExtraReplacements: [{ from: 'клод' }] }),
+    () => quick(['-p', 'assembly'], { assemblyReplacements: [{ from: 'клод' }] }),
     e => e.isConfigError === true,
   );
 });
 
-test('assemblyOptionsFromConfig: пустой конфиг и null — встроенный словарь, язык явный', () => {
-  const empty = {
-    speechModels: undefined, keyterms: undefined, replacements: undefined, extraReplacements: [], assemblyAutoLang: false,
-  };
-  assert.deepEqual(assemblyOptionsFromConfig({}), empty);
-  // null в конфиге (так его пишет DEFAULTS) — тоже встроенный словарь.
-  assert.deepEqual(assemblyOptionsFromConfig({
-    assemblySpeechModels: null, assemblyKeyterms: null, assemblyReplacements: null, assemblyExtraReplacements: null,
-  }), empty);
+// Словарь AssemblyAI из конфига. Модели и термины: не массив — встроенные (vocabulary.js), массив —
+// ровно он, [] — не слать. Замены — один список: свои правила добавляются к встроенным.
+
+test('assemblyOptionsFromConfig: пустой конфиг — встроенные модели, словарь и замены', () => {
+  const builtIn = { speechModels: undefined, keyterms: undefined, replacements: undefined, extraReplacements: [] };
+  assert.deepEqual(assemblyOptionsFromConfig({}), builtIn);
+  // Так конфиг пишет DEFAULTS.
+  assert.deepEqual(assemblyOptionsFromConfig({ assemblySpeechModels: null, assemblyKeyterms: null, assemblyReplacements: [] }), builtIn);
 });
 
-test('assemblyOptionsFromConfig: массивы из конфига идут как есть, [] — не слать / без замен', () => {
+test('assemblyOptionsFromConfig: свои замены добавляются к встроенным, false — без замен вовсе', () => {
   const own = { from: 'вайбкодинг', to: 'вайб-кодинг' };
-  const o = assemblyOptionsFromConfig({
-    assemblySpeechModels: [], assemblyKeyterms: ['собес'], assemblyReplacements: [], assemblyAutoLang: true,
-  });
+  const added = assemblyOptionsFromConfig({ assemblyReplacements: [own] });
+  assert.equal(added.replacements, undefined); // встроенные остаются
+  assert.deepEqual(added.extraReplacements, [own]);
+  const off = assemblyOptionsFromConfig({ assemblyReplacements: false });
+  assert.deepEqual(off.replacements, []);      // встроенных нет
+  assert.deepEqual(off.extraReplacements, []);
+});
+
+test('assemblyOptionsFromConfig: модели и словарь из конфига идут как есть, [] — не слать, мусор — встроенные', () => {
+  const o = assemblyOptionsFromConfig({ assemblySpeechModels: [], assemblyKeyterms: ['собес'] });
   assert.deepEqual(o.speechModels, []);
   assert.deepEqual(o.keyterms, ['собес']);
-  assert.deepEqual(o.replacements, []);
-  assert.equal(o.assemblyAutoLang, true);
-  // Свой список замен вместо встроенного; дополнительные — отдельно, движок добавит их к итогу.
-  const custom = assemblyOptionsFromConfig({ assemblyReplacements: [own], assemblyExtraReplacements: [own] });
-  assert.deepEqual(custom.replacements, [own]);
-  assert.deepEqual(custom.extraReplacements, [own]);
-  // Мусор вместо массива/boolean — встроенный словарь и явный язык.
-  const junk = assemblyOptionsFromConfig({ assemblySpeechModels: 'universal-2', assemblyKeyterms: 5, assemblyReplacements: true, assemblyAutoLang: 'yes' });
+  const junk = assemblyOptionsFromConfig({ assemblySpeechModels: 'universal-2', assemblyKeyterms: 5, assemblyReplacements: true });
   assert.equal(junk.speechModels, undefined);
   assert.equal(junk.keyterms, undefined);
   assert.equal(junk.replacements, undefined);
-  assert.equal(junk.assemblyAutoLang, false);
+  assert.deepEqual(junk.extraReplacements, []);
 });
 
 test('assemblyOptionsFromConfig: неверное правило — isConfigError с шаблоном правила', () => {
   assert.throws(
-    () => assemblyOptionsFromConfig({ assemblyExtraReplacements: [{ from: 'клод' }] }),
+    () => assemblyOptionsFromConfig({ assemblyReplacements: [{ from: 'клод' }] }),
     e => e.isConfigError === true && /Замена «клод»: нужна строка to/.test(e.message),
   );
   assert.throws(
@@ -225,10 +195,8 @@ test('speakerNameChoices: свободных имён нет — по умолч
   assert.match(unnamed.choices[1].note, /тот же человек: объединить/);
 });
 
-test('languageLabel: авто в UI у AssemblyAI без assemblyAutoLang — русский, с подсказкой', () => {
-  assert.equal(languageLabel({ autoLang: true, lang: 'en', provider: 'assembly', assemblyAutoLang: false }), 'ru (у AssemblyAI авто выкл., см. README)');
-  assert.equal(languageLabel({ autoLang: true, lang: 'en', provider: 'assembly', assemblyAutoLang: true }), 'авто');
-  assert.equal(languageLabel({ autoLang: true, lang: 'en', provider: 'deepgram' }), 'авто');
-  assert.equal(languageLabel({ autoLang: false, lang: 'en', provider: 'assembly' }), 'en');
-  assert.equal(languageLabel({ autoLang: false, lang: '' }), 'ru');
+// В сводке опций перед запуском язык виден человеку: «авто», а не служебное значение.
+test('languageLabel: auto — «авто», код языка — как есть', () => {
+  assert.equal(languageLabel('auto'), 'авто');
+  assert.equal(languageLabel('en'), 'en');
 });

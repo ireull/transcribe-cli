@@ -75,13 +75,6 @@ test('formatMarkdown: имя ключуется исходным id, метка 
   assert.doesNotMatch(md, /Speaker 2/);
 });
 
-test('formatMarkdown: блок саммари вставляется', () => {
-  const md = formatMarkdown(utterData, true, 'T', {}, true, 'Обсудили релиз.');
-  assert.match(md, /## Краткое содержание\n\nОбсудили релиз\./);
-  // саммари идёт до транскрипта
-  assert.ok(md.indexOf('Краткое содержание') < md.indexOf('Привет'));
-});
-
 test('formatMarkdown: без спикеров — параграфы', () => {
   const data = {
     results: { channels: [{ alternatives: [{ paragraphs: { paragraphs: [
@@ -368,6 +361,33 @@ test('runTranscription: прочие ошибки возвращают null', as
   }
 });
 
+// Язык — одна опция lang: код уходит в Deepgram как language, 'auto' — как detect_language
+// (оба сразу слать нельзя).
+test('runTranscription: Deepgram — lang auto уходит как detect_language, код языка — как language', async () => {
+  const orig = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), 'tx-run-lang-'));
+  const audio = join(dir, 'a.opus');
+  writeFileSync(audio, 'audio');
+  const urls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    urls.push(new URL(url));
+    await drainBody(opts.body);
+    return httpResp(200, { metadata: { duration: 4 }, results: { channels: [{ alternatives: [{ transcript: 'Привет.' }] }] } });
+  };
+  try {
+    const base = { speakers: false, apiKey: 'k', outputDir: dir, quiet: true };
+    assert.ok(await runTranscription(audio, { ...base, lang: 'auto' }));
+    assert.ok(await runTranscription(audio, { ...base, lang: 'en' }));
+    assert.equal(urls[0].searchParams.get('detect_language'), 'true');
+    assert.equal(urls[0].searchParams.get('language'), null);
+    assert.equal(urls[1].searchParams.get('language'), 'en');
+    assert.equal(urls[1].searchParams.get('detect_language'), null);
+  } finally {
+    globalThis.fetch = orig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Транскрипт уже получен и оплачен: Ctrl+C на вопросе про имена спикеров (или сбой в самом
 // вопросе) раньше выбрасывал его целиком — приходилось транскрибировать заново.
 test('runTranscription: отмена или сбой переименования спикеров не теряет транскрипт', async () => {
@@ -416,33 +436,6 @@ test('runTranscription: onError получает ошибку, из-за кот�
     assert.equal(out, null);
     assert.equal(seen.length, 1);
     assert.match(seen[0], /закончился баланс/);
-  } finally {
-    globalThis.fetch = orig;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// В тихом режиме спиннера нет: без onWarning файл сохранялся бы без саммари, код выхода 0,
-// и о том, что саммари не получилось, не узнал бы никто.
-test('runTranscription: в тихом режиме пропущенное саммари приходит через onWarning, транскрипт сохранён', async () => {
-  const orig = globalThis.fetch;
-  const dir = mkdtempSync(join(tmpdir(), 'tx-run-warn-'));
-  const audio = join(dir, 'a.opus');
-  writeFileSync(audio, 'audio');
-  globalThis.fetch = async (_url, opts = {}) => {
-    await drainBody(opts.body);
-    return httpResp(200, { metadata: { duration: 4 }, results: { channels: [{ alternatives: [{ transcript: 'Привет.' }] }] } });
-  };
-  const warnings = [];
-  try {
-    const out = await runTranscription(audio, {
-      speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true,
-      summarize: async () => { throw new Error('Gemini: неверный ключ (403)'); },
-      onWarning: m => warnings.push(m),
-    });
-    assert.ok(out, 'файл сохранён');
-    assert.match(readFileSync(out, 'utf-8'), /Привет\./);
-    assert.deepEqual(warnings, ['Саммари пропущено: Gemini: неверный ключ (403)']);
   } finally {
     globalThis.fetch = orig;
     rmSync(dir, { recursive: true, force: true });
@@ -627,7 +620,7 @@ async function runAssembly(done, opts = {}) {
     const calls = fakeAssembly(done);
     if (opts.quiet === false) console.log = (...a) => printed.push(a.join(' '));
     const out = await runTranscription(audio, {
-      provider: 'assembly', assemblyKey: 'k', lang: 'ru', autoLang: true, outputDir: dir, quiet: true,
+      provider: 'assembly', assemblyKey: 'k', lang: 'ru', outputDir: dir, quiet: true,
       pollIntervalMs: 1, ...opts,
     });
     return { calls, out, md: out ? readFileSync(out, 'utf-8') : '', printed };
@@ -647,7 +640,7 @@ const DIALOG = {
   ],
 };
 
-test('runTranscription: AssemblyAI — stt-3-7 и словарь по умолчанию, при авто в UI — русский', async () => {
+test('runTranscription: AssemblyAI — для русского stt-3-7 и словарь по умолчанию', async () => {
   const { calls, md } = await runAssembly(DIALOG);
   assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
   assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
@@ -660,23 +653,22 @@ test('runTranscription: AssemblyAI — stt-3-7 и словарь по умолч
   assert.ok(!md.includes('Speaker B'));
 });
 
-test('runTranscription: AssemblyAI — авто в UI и старый cfg.lang=en: всё равно русский', async () => {
-  const { calls } = await runAssembly(DIALOG, { lang: 'en' });
-  assert.equal(calls.submitBody.language_code, 'ru');
-  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
-});
-
-test('runTranscription: AssemblyAI — assemblyAutoLang включает language_detection, переопределения из конфига', async () => {
-  const { calls } = await runAssembly(DIALOG, {
-    assemblyAutoLang: true, speechModels: [], keyterms: ['собес'], replacements: [],
-  });
+// lang: 'auto' — язык определяет AssemblyAI. Определению тоже нужна stt-3-7 (иначе русский уйдёт
+// на universal-2), поэтому встроенные модели и словарь уходят и в этом случае.
+test('runTranscription: AssemblyAI — lang auto включает language_detection и оставляет встроенный словарь', async () => {
+  const { calls } = await runAssembly(DIALOG, { lang: 'auto' });
   assert.equal(calls.submitBody.language_detection, true);
   assert.ok(!('language_code' in calls.submitBody));
+  assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
+  assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
+});
+
+test('runTranscription: AssemblyAI — переопределения из конфига; с явным другим языком встроенного словаря нет', async () => {
+  const { calls } = await runAssembly(DIALOG, { speechModels: [], keyterms: ['собес'], replacements: [] });
+  assert.equal(calls.submitBody.language_code, 'ru');
   assert.ok(!('speech_models' in calls.submitBody));
   assert.deepEqual(calls.submitBody.keyterms_prompt, ['собес']);
-  // Явный язык (быстрый режим, autoLang=false) сильнее assemblyAutoLang; встроенного словаря
-  // для английского нет.
-  const explicit = await runAssembly(DIALOG, { assemblyAutoLang: true, autoLang: false, lang: 'en' });
+  const explicit = await runAssembly(DIALOG, { lang: 'en' });
   assert.equal(explicit.calls.submitBody.language_code, 'en');
   assert.ok(!('language_detection' in explicit.calls.submitBody));
   assert.ok(!('speech_models' in explicit.calls.submitBody));
@@ -687,6 +679,20 @@ test('runTranscription: неверное правило замены — оши�
   const { calls, out } = await runAssembly(DIALOG, { extraReplacements: [{ from: 'клод' }] });
   assert.equal(out, null);
   assert.equal(calls.fetches, 0);
+});
+
+// В тихом режиме (`-q`) консоль молчит: без onWarning о том, что запись ушла на запасную модель
+// с вдвое большим числом ошибок, не узнал бы никто — файл сохранён, код выхода 0.
+test('runTranscription: в тихом режиме предупреждение приходит через onWarning', async () => {
+  const warnings = [];
+  const { out } = await runAssembly({ ...DIALOG, speech_model_used: 'universal-2' }, { onWarning: m => warnings.push(m) });
+  assert.ok(out, 'файл сохранён');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /запасная модель universal-2/);
+  // Без повода предупреждений нет.
+  const quietOk = [];
+  await runAssembly(DIALOG, { onWarning: m => quietOk.push(m) });
+  assert.deepEqual(quietOk, []);
 });
 
 test('runTranscription: русская запись на universal-2 — предупреждение в консоли', async () => {

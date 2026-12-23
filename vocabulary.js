@@ -1,7 +1,7 @@
 // Словарь AssemblyAI по умолчанию: какими моделями распознавать, какие термины подсказать модели
 // и какие систематические написания поправить после распознавания. Это значения по умолчанию для
-// CLI и engine.js; в CLI их переопределяет конфиг (assemblySpeechModels, assemblyKeyterms,
-// assemblyReplacements, assemblyExtraReplacements).
+// CLI и engine.js; в CLI модели и термины переопределяет конфиг (assemblySpeechModels,
+// assemblyKeyterms), а свои замены добавляются к встроенным (assemblyReplacements).
 
 // Модели по приоритету (speech_models). Без них AssemblyAI берёт дефолт аккаунта
 // [universal-3-5-pro, universal-2]: русского в universal-3-5-pro нет, и русская запись молча

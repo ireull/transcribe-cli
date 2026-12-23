@@ -1,7 +1,7 @@
 import { drive as driveApi } from '@googleapis/drive';
 import { GoogleAuth } from 'google-auth-library';
 import { createWriteStream, existsSync, readFileSync, copyFileSync, mkdirSync, renameSync, rmSync } from 'fs';
-import { join, basename } from 'path';
+import { join } from 'path';
 import chalk from 'chalk';
 import ora from 'ora';
 import { sanitizeFilename } from './transcribe.js';
@@ -45,9 +45,10 @@ export function importSaKey(sourcePath) {
 }
 
 /**
- * Создает авторизованный Drive-клиент.
+ * Создает авторизованный Drive-клиент. Только чтение (drive.readonly): CLI записи на Диске
+ * не меняет, поэтому на папки Meet сервис-аккаунту достаточно доступа «Читатель».
  */
-function getDriveClient(write = false) {
+function getDriveClient() {
   if (!existsSync(SA_KEY_PATH)) {
     throw new Error(
       `SA-ключ не найден: ${SA_KEY_PATH}\n` +
@@ -58,11 +59,7 @@ function getDriveClient(write = false) {
   const key = JSON.parse(readFileSync(SA_KEY_PATH, 'utf-8'));
   const auth = new GoogleAuth({
     credentials: key,
-    // По умолчанию readonly; полный `drive` (read+write) запрашиваем только
-    // когда нужна запись — переименование исходника. Least privilege.
-    scopes: [write
-      ? 'https://www.googleapis.com/auth/drive'
-      : 'https://www.googleapis.com/auth/drive.readonly'],
+    scopes: ['https://www.googleapis.com/auth/drive.readonly'],
   });
 
   return driveApi({ version: 'v3', auth });
@@ -379,42 +376,10 @@ export function describeRoots(roots) {
  * Главная функция — получает Drive-клиент и список записей.
  * Возвращает { drive, files, roots }.
  */
-export async function getMeetRecordings({ limit = 500, write = false, ...opts } = {}) {
-  const drive = getDriveClient(write);
+export async function getMeetRecordings({ limit = 500, ...opts } = {}) {
+  const drive = getDriveClient();
   const { files, roots } = await collectRecordings(drive, limit, opts);
   return { drive, files, roots };
-}
-
-/**
- * Переименовывает файл на Google Drive (metadata-only update — контент не
- * трогается). Требует write-scope у клиента (getDriveClient(true)) и доступа
- * «Редактор» у SA к файлу; иначе Drive вернёт 403 — вызывающий ловит ошибку.
- */
-export async function renameDriveFile(drive, fileId, newName) {
-  await drive.files.update({
-    fileId,
-    requestBody: { name: newName },
-    supportsAllDrives: true,
-  });
-}
-
-/**
- * Вычисляет имя для переименования исходника на Диске — или `null`, если
- * переименовывать не нужно. Берём ровно имя выходного `.md` (то, что увидел
- * пользователь, включая коллизийный суффикс `_N` — ничего не режем). Возвращаем
- * `null`, когда имя бессмысленное: fallback `transcript` или дефолт
- * «Запись[ — дата]» (саммари выкл/упало — переименовывать код в код не нужно),
- * либо когда имя уже совпадает с текущим. Сохраняем исходное медиа-расширение,
- * если оно реально было (regex заякорен на `$` и на whitelist — точки в датах
- * вида `2026.05.26` за расширение не принимаются).
- */
-export function driveRenameTarget(outPath, originalName) {
-  const newBase = basename(outPath, '.md');
-  if (!newBase || newBase === 'transcript' || /^Запись( —|$)/.test(newBase)) return null;
-  const m = (originalName || '').match(/\.(mp4|mkv|webm|mov|avi|m4a|mp3|wav|ogg|flac)$/i);
-  const ext = m ? m[0] : '';
-  const target = ext && !newBase.toLowerCase().endsWith(ext.toLowerCase()) ? `${newBase}${ext}` : newBase;
-  return target === originalName ? null : target;
 }
 
 /**
@@ -439,7 +404,7 @@ export function formatDate(dateStr) {
  * Чистит авто-имя записи Google Meet до «Ядро — YYYY-MM-DD».
  * Срезает «– Recording N», таймзоны/время, нормализует дату.
  * Определяет «дефолтные» имена (код встречи xxx-xxxx-xxx или пусто) —
- * для них имя осмысленным не считается (потом возьмём из саммари LLM).
+ * для них имя осмысленным не считается: `isGeneric`, а в `clean` — «Запись — дата».
  *
  * Возвращает { clean, isGeneric }.
  *   "Planning & Status check - 2026/06/01 15:30 CEST – Recording 2"

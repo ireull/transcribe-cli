@@ -126,10 +126,10 @@ export function convertToOpus(input, outDir, { hq = false } = {}) {
  *
  * @param {{utterances:Array<{speaker:any,start:number,transcript:string}>,
  *          duration?:number, title?:string, speakerNames?:object,
- *          merge?:boolean, summary?:string, model?:string}} arg
+ *          merge?:boolean, model?:string}} arg
  * @returns {string}
  */
-export function assembleMarkdown({ utterances = [], duration = 0, title = '', speakerNames = {}, merge = true, summary = '', model = '' } = {}) {
+export function assembleMarkdown({ utterances = [], duration = 0, title = '', speakerNames = {}, merge = true, model = '' } = {}) {
   // Метку «Speaker A» печатаем, только если она что-то различает: спикеров
   // больше одного или спикеру задали имя. У монолога она — шум в каждом блоке.
   const distinct = new Set(utterances.map(u => u.speaker));
@@ -145,8 +145,6 @@ export function assembleMarkdown({ utterances = [], duration = 0, title = '', sp
     lines.push(`> Длительность: ${h ? h + ':' + String(m).padStart(2, '0') : m}:${String(s).padStart(2, '0')}`, '');
   }
   if (model) lines.push(`> Модель: ${model}`, '');
-
-  if (summary) lines.push('## Краткое содержание', '', summary.trim(), '');
 
   const labelOf = spk => speakerNames[spk] || speakerLabel(spk);
 

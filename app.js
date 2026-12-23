@@ -10,8 +10,7 @@ import { loadConfig, saveConfig, CONFIG_PATH } from './config.js';
 import { pickFile, pickFiles, pickFolder, pickJsonFile, openFile, revealFile, copyToClipboard } from './dialogs.js';
 import { createShortcut, removeShortcut, shortcutExists } from './shortcut.js';
 import { runTranscription, isUrl, makeTmp, cleanTmp, formatTs, speakerLabel } from './transcribe.js';
-import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, formatSize, formatDate, recordingName, describeRoots, describeCounts, renameDriveFile, driveRenameTarget } from './gdrive.js';
-import { summarizeTranscript } from './summarize.js';
+import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, formatSize, formatDate, recordingName, describeRoots, describeCounts } from './gdrive.js';
 import { compileReplacements } from './vocabulary.js';
 import { runUpgrade, checkForUpdate, getInstalledVersion, compareVersions } from './upgrade.js';
 import { parseArgs, helpText } from './args.js';
@@ -19,13 +18,6 @@ import { parseArgs, helpText } from './args.js';
 // Ctrl+C внутри inquirer-промпта бросает ExitPromptError. Ловим его, чтобы
 // трактовать как «назад», а не «убить приложение».
 const isExitPrompt = (e) => !!e && (e.name === 'ExitPromptError' || /force closed/i.test(e.message || ''));
-
-// Callback саммари для runTranscription. undefined, если фича выключена или нет ключа —
-// тогда транскрипция идёт как раньше, без обращения к Gemini.
-function buildSummarizeCb(cfg) {
-  if (!cfg.summaryEnabled || !cfg.geminiKey) return undefined;
-  return (text) => summarizeTranscript(text, { apiKey: cfg.geminiKey, model: cfg.summaryModel });
-}
 
 // ─── Переименование спикеров ────────────────────────────────────────
 
@@ -342,27 +334,24 @@ async function ensureProviderKey(cfg) {
 function transcriptionOptionsFromConfig(cfg) {
   const provider = cfg.provider || 'deepgram';
   const opts = { ...optionsFromConfig(cfg), ...(provider === 'assembly' ? assemblyOptionsFromConfig(cfg) : {}) };
-  opts.summarize = buildSummarizeCb(cfg);
   opts.provider = provider;
   opts.assemblyKey = cfg.assemblyKey;
   return opts;
 }
 
-// Переопределения AssemblyAI из конфига. Не массив (null по умолчанию) — undefined: встроенный
-// словарь из vocabulary.js, так обновление пакета приносит новый, а в конфиге не застывает старая
-// копия. [] — не слать/без замен, свой массив — вместо встроенного; assemblyExtraReplacements
-// добавляются к тому, что получилось.
+// Словарь AssemblyAI из конфига. Модели и термины: не массив (null по умолчанию) — undefined, то
+// есть встроенные из vocabulary.js: так обновление пакета приносит новый словарь, а в конфиге не
+// застывает старая копия; массив — ровно он, [] — не слать. Замены — один список своих правил:
+// они добавляются к встроенным (extraReplacements), false выключает замены вовсе.
 export function assemblyOptionsFromConfig(cfg) {
   const list = v => (Array.isArray(v) ? v : undefined);
   const opts = {
     speechModels: list(cfg.assemblySpeechModels),
     keyterms: list(cfg.assemblyKeyterms),
-    replacements: list(cfg.assemblyReplacements),
-    extraReplacements: list(cfg.assemblyExtraReplacements) || [],
-    assemblyAutoLang: cfg.assemblyAutoLang === true,
+    replacements: cfg.assemblyReplacements === false ? [] : undefined,
+    extraReplacements: list(cfg.assemblyReplacements) || [],
   };
   try {
-    compileReplacements(opts.replacements);
     compileReplacements(opts.extraReplacements);
   } catch (e) {
     throw Object.assign(new Error(`Конфиг ${CONFIG_PATH}: ${e.message}`), { isConfigError: true });
@@ -370,11 +359,9 @@ export function assemblyOptionsFromConfig(cfg) {
   return opts;
 }
 
-// Язык для сводок. У AssemblyAI автоопределение отдельное (assemblyAutoLang): при авто в UI без
-// него запись уходит на русском (runTranscription), это и показываем.
-export function languageLabel({ autoLang, lang, provider, assemblyAutoLang }) {
-  if (!autoLang) return lang || 'ru';
-  return provider === 'assembly' && !assemblyAutoLang ? 'ru (у AssemblyAI авто выкл., см. README)' : 'авто';
+// Язык в сводках: 'auto' человеку показываем как «авто».
+export function languageLabel(lang) {
+  return lang === 'auto' ? 'авто' : lang;
 }
 
 // ─── Опции ──────────────────────────────────────────────────────────
@@ -383,13 +370,14 @@ export function languageLabel({ autoLang, lang, provider, assemblyAutoLang }) {
 // (editTranscriptionOptions). Перед запуском НЕ спрашиваются — все пользуются
 // дефолтами, и промпт на каждый запуск был лишним действием.
 // Чистый маппинг cfg → opts для runTranscription (отсутствие ключа = вкл).
+// lang — код языка или 'auto' (провайдер определяет сам): одна настройка на оба провайдера.
 export function optionsFromConfig(cfg) {
+  const lang = String(cfg.lang || 'ru').trim();
   return {
     speakers: cfg.speakers !== false,
     merge: cfg.mergeUtterances !== false,
-    numerals: cfg.numerals !== false,
-    autoLang: cfg.autoLang !== false,
-    lang: cfg.lang || 'ru',
+    // Конфиг правят и руками: «Auto» ушло бы провайдеру кодом языка и уронило запрос.
+    lang: /^auto$/i.test(lang) ? 'auto' : lang,
   };
 }
 
@@ -399,19 +387,11 @@ export function optionsFromConfig(cfg) {
 // Провайдер с флага приносит и свои опции из конфига (словарь AssemblyAI), поэтому сборка идёт
 // от конфига с подменённым провайдером; неверное правило замены — isConfigError, как в меню.
 // env — окружение: оттуда ключи, если их нет ни во флаге, ни в конфиге.
-//
-// Язык. Флаг -l — явный язык у любого провайдера; `-l auto` — автоопределение, у AssemblyAI
-// вместе с его отдельным переключателем assemblyAutoLang: просьба явная. Без флага Deepgram
-// берёт язык из конфига (так было до флагов, на это опираются скрипты), а AssemblyAI следует
-// Настройкам, как в меню: при авто — русский или автоопределение (assemblyAutoLang), устаревший
-// cfg.lang не используется (runTranscription).
+// Язык — та же настройка, что в меню; флаг -l её перебивает (`-l auto` — автоопределение).
 export function quickModeOptions(flags, cfg, env = process.env) {
   const provider = flags.provider || cfg.provider || 'deepgram';
   const opts = transcriptionOptionsFromConfig({ ...cfg, provider });
-
-  if (flags.lang === 'auto') { opts.autoLang = true; opts.assemblyAutoLang = true; }
-  else if (flags.lang) { opts.lang = flags.lang; opts.autoLang = false; }
-  else opts.autoLang = provider === 'assembly' && cfg.autoLang !== false;
+  if (flags.lang) opts.lang = flags.lang;
 
   for (const key of ['speakers', 'merge']) {
     if (flags[key] !== undefined) opts[key] = flags[key];
@@ -424,11 +404,6 @@ export function quickModeOptions(flags, cfg, env = process.env) {
     if (provider === 'assembly') opts.speechModels = flags.model.split(',').map(m => m.trim()).filter(Boolean);
     else opts.model = flags.model;
   }
-  // --summary включает саммари и при выключенной настройке; без ключа Gemini callback пустой —
-  // вызывающий сообщает об этом до запуска.
-  if (flags.summary !== undefined) {
-    opts.summarize = flags.summary ? buildSummarizeCb({ ...cfg, summaryEnabled: true }) : undefined;
-  }
   opts.apiKey = provider === 'assembly' ? '' : (flags.apiKey || cfg.apiKey || env.DEEPGRAM_API_KEY || '');
   opts.assemblyKey = flags.assemblyKey || cfg.assemblyKey || env.ASSEMBLYAI_API_KEY || '';
   return opts;
@@ -437,61 +412,56 @@ export function quickModeOptions(flags, cfg, env = process.env) {
 const providerName = provider => (provider === 'assembly' ? 'AssemblyAI' : 'Deepgram');
 
 // Однострочная сводка активных опций — печатается перед запуском, чтобы было
-// видно, с чем пойдёт транскрипция, без лишнего промпта. Показывает только то, что на запись
-// влияет: AssemblyAI размечает спикеров всегда, а «числа цифрами» — ручка Deepgram.
+// видно, с чем пойдёт транскрипция, без лишнего промпта. Показывает то, что на запись влияет:
+// AssemblyAI размечает спикеров всегда, какой бы ни была настройка.
 function optionsSummary(opts) {
-  const assembly = opts.provider === 'assembly';
+  return `${providerName(opts.provider)} · ${describeOptions(opts)}`;
+}
+
+function describeOptions(opts) {
   return [
-    providerName(opts.provider),
-    assembly || opts.speakers ? 'спикеры' : 'без спикеров',
+    opts.provider === 'assembly' || opts.speakers ? 'спикеры' : 'без спикеров',
     opts.merge ? 'склейка' : 'без склейки',
-    ...(assembly ? [] : [opts.numerals ? 'числа цифрами' : 'числа словами']),
-    `язык: ${languageLabel(opts)}`,
+    `язык: ${languageLabel(opts.lang)}`,
   ].join(' · ');
 }
 
-// Единый чеклист опций — пункт Настроек. Предзаполнен из конфига.
-// Порядок фиксированный: пункты не прыгают при вкл/выкл.
+// Опции транскрипции — пункт Настроек: чеклист и язык записи. Предзаполнено из конфига.
 async function editTranscriptionOptions(cfg) {
   const picked = await checkbox({
-    message: 'Опции транскрипции (␣ вкл/выкл · ↵ сохранить · ^C назад):',
+    message: 'Опции транскрипции (␣ вкл/выкл · ↵ дальше · ^C назад):',
     choices: [
       { name: 'Разделять спикеров',              value: 'speakers', checked: cfg.speakers !== false },
       { name: 'Склеивать реплики одного спикера', value: 'merge',    checked: cfg.mergeUtterances !== false },
-      { name: 'Числа цифрами',                    value: 'numerals', checked: cfg.numerals !== false },
-      { name: 'Авто-определение языка',           value: 'autoLang', checked: cfg.autoLang !== false },
     ],
     loop: false,
   });
 
-  const speakers = picked.includes('speakers');
-  const merge    = picked.includes('merge');
-  const numerals = picked.includes('numerals');
-  const autoLang = picked.includes('autoLang');
-
-  // Язык спрашиваем только если автоопределение выключено.
-  let lang = cfg.lang || 'ru';
-  if (!autoLang) {
-    lang = await select({
-      message: 'Язык аудио',
-      choices: [
-        { name: '🇷🇺  Русский', value: 'ru' },
-        { name: '🇬🇧  English', value: 'en' },
-        { name: '🌐  Другой', value: 'other' },
-      ],
-      default: cfg.lang && ['ru', 'en'].includes(cfg.lang) ? cfg.lang : 'ru',
-    });
-    if (lang === 'other') lang = await input({ message: 'Код языка (BCP-47):', default: 'ru' });
+  // Язык — одна настройка на оба провайдера. «Авто» выбирает один язык на всю запись, тот,
+  // которого в ней больше: на смешанной записи остальная речь пострадает.
+  const current = optionsFromConfig(cfg).lang;
+  let lang = await select({
+    message: 'Язык записи',
+    choices: [
+      { name: '🇷🇺  Русский', value: 'ru' },
+      { name: '🇬🇧  English', value: 'en' },
+      { name: '🌐  Авто — определить по записи (один язык на всю запись)', value: 'auto' },
+      { name: chalk.dim(['ru', 'en', 'auto'].includes(current) ? 'Другой код языка...' : `Другой код языка... (сейчас ${current})`), value: 'other' },
+    ],
+    default: ['ru', 'en', 'auto'].includes(current) ? current : 'other',
+  });
+  if (lang === 'other') {
+    lang = (await input({ message: 'Код языка (например de, es, uk):', default: ['ru', 'en', 'auto'].includes(current) ? '' : current })).trim() || current;
+    if (/^auto$/i.test(lang)) lang = 'auto';
   }
 
   // Применяем и сохраняем только после ВСЕХ промптов: Ctrl+C на любом шаге —
-  // чистая отмена (ExitPromptError всплывает в interactiveMenu), cfg не трогаем.
-  cfg.speakers = speakers; cfg.mergeUtterances = merge; cfg.numerals = numerals;
-  cfg.autoLang = autoLang; cfg.lang = lang;
+  // чистая отмена (ExitPromptError ловит editSettings), cfg не трогаем.
+  cfg.speakers = picked.includes('speakers');
+  cfg.mergeUtterances = picked.includes('merge');
+  cfg.lang = lang;
   saveConfig(cfg);
-  console.log(chalk.green(`  Сохранено: ${optionsSummary({
-    ...optionsFromConfig(cfg), provider: cfg.provider, assemblyAutoLang: cfg.assemblyAutoLang === true,
-  })}`));
+  console.log(chalk.green(`  Сохранено: ${optionsSummary({ ...optionsFromConfig(cfg), provider: cfg.provider })}`));
 }
 
 // Папка по умолчанию, когда исходника на диске нет (ссылка, запись Meet): прошлая, а если её
@@ -589,27 +559,6 @@ async function runUrlMode(apiKey, opts, cfg) {
   return out;
 }
 
-// Переименование исходной записи на Google Drive в имя транскрипта.
-// Срабатывает только для generic-записей (коды встреч) и только с подтверждения.
-// Имя берём из готового .md (basename без расширения и без коллизийного _N).
-async function maybeRenameDriveSource(drive, file, outPath) {
-  const target = driveRenameTarget(outPath, file.name);
-  if (!target) return; // имя бессмысленное (саммари выкл) или уже совпадает
-
-  console.log();
-  console.log(chalk.cyan(`  Запись на Диске: ${file.name}`));
-  if (!(await yesNo(`Переименовать её в «${target}»?`, true))) return;
-
-  const sp = ora({ text: chalk.cyan('Переименовываю на Google Drive...'), spinner: 'dots' }).start();
-  try {
-    await renameDriveFile(drive, file.id, target);
-    sp.succeed(`Переименовано на Диске: ${target}`);
-  } catch (e) {
-    sp.fail(chalk.yellow(`Не удалось переименовать на Диске: ${e.message}`));
-    console.log(chalk.dim('  Нужен доступ «Редактор» у service-account на эту запись (не «Просмотр»).'));
-  }
-}
-
 async function runMeetMode(apiKey, opts, cfg) {
   // Проверка SA-ключа — если нет, предлагаем импортировать
   if (!hasSaKey()) {
@@ -667,7 +616,7 @@ async function runMeetMode(apiKey, opts, cfg) {
 
   let drive, files, roots;
   try {
-    ({ drive, files, roots } = await getMeetRecordings({ write: cfg.renameDriveSource }));
+    ({ drive, files, roots } = await getMeetRecordings());
     const where = roots.length ? chalk.dim(` · папки: ${describeRoots(roots)}`) : '';
     spinner.succeed(`Найдено записей: ${files.length}${where}`);
   } catch (e) {
@@ -742,14 +691,14 @@ async function runMeetMode(apiKey, opts, cfg) {
 
   // Опции транскрипции — из конфига (менять: Настройки → Опции транскрипции).
   console.log(chalk.dim(`  Опции: ${optionsSummary(opts)} · менять: Настройки`));
-  // Чистим авто-имя Meet (файл или, если файл назван кодом встречи, папка
-  // встречи); если и там дефолт — имя возьмётся из саммари.
-  const { clean, isGeneric } = recordingName(selectedFile);
+  // Чистим авто-имя Meet (файл или, если файл назван кодом встречи, папка встречи);
+  // если и там код — транскрипт называется «Запись — дата».
+  const { clean } = recordingName(selectedFile);
 
   // Куда сохранить
   const fallback = fallbackOutputDir(cfg);
   const outputDir = await askOutputDir(cfg, fallback.dir, fallback.label);
-  opts = await withSpeakerCount({ ...opts, name: clean, nameIsGeneric: isGeneric });
+  opts = await withSpeakerCount({ ...opts, name: clean });
 
   // Скачиваем во временную папку
   const tmpDir = makeTmp();
@@ -759,10 +708,7 @@ async function runMeetMode(apiKey, opts, cfg) {
     const filePath = await downloadFile(drive, selectedFile.id, selectedFile.name, tmpDir);
     console.log();
     out = await runTranscription(filePath, { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
-    if (out) {
-      if (cfg.renameDriveSource && isGeneric) await maybeRenameDriveSource(drive, selectedFile, out);
-      await offerPostActions(out);
-    }
+    if (out) await offerPostActions(out);
   } catch (e) {
     if (e.isAuthError) throw e;
     console.log(chalk.red(`  Ошибка: ${e.message}`));
@@ -821,57 +767,6 @@ async function editSpeakerNames(cfg) {
   }
 }
 
-// ─── Настройки авто-саммари ──────────────────────────────────────────
-
-async function editSummarySettings(cfg) {
-  const DEFAULT_MODEL = 'gemini-3.5-flash';
-  while (true) {
-    console.log();
-    console.log(chalk.cyan('  Авто-саммари (Google Gemini):'));
-    console.log(`    Статус: ${cfg.summaryEnabled ? chalk.green('вкл') : chalk.dim('выкл')}`);
-    console.log(`    Ключ:   ${cfg.geminiKey ? chalk.green('✓ задан') : chalk.red('✗ нет')}`);
-    console.log(`    Модель: ${cfg.summaryModel || DEFAULT_MODEL}`);
-    console.log(chalk.dim('    Ключ бесплатно (без карты): https://aistudio.google.com/app/apikey'));
-    console.log();
-
-    const action = await select({
-      message: 'Авто-саммари',
-      choices: [
-        { name: cfg.summaryEnabled ? '🔕  Выключить' : '🔔  Включить', value: 'toggle' },
-        { name: '🔑  Ключ Gemini', value: 'key' },
-        { name: '🤖  Модель', value: 'model' },
-        { name: '↩️   Назад', value: 'back' },
-      ],
-    });
-    if (action === 'back') break;
-
-    if (action === 'toggle') {
-      if (!cfg.summaryEnabled && !cfg.geminiKey) {
-        console.log(chalk.yellow('  Сначала задайте ключ Gemini.'));
-      } else {
-        cfg.summaryEnabled = !cfg.summaryEnabled; saveConfig(cfg);
-        console.log(chalk.green(`  ${cfg.summaryEnabled ? 'Включено' : 'Выключено'}.`));
-      }
-    } else if (action === 'key') {
-      const k = await input({ message: 'Ключ Gemini (AIza...):' });
-      if (k.trim()) { cfg.geminiKey = k.trim(); saveConfig(cfg); console.log(chalk.green('  Сохранено.')); }
-    } else if (action === 'model') {
-      const m = await select({
-        message: 'Модель саммари',
-        choices: [
-          { name: 'gemini-3.5-flash  (дефолт)', value: 'gemini-3.5-flash' },
-          { name: 'gemini-2.5-flash', value: 'gemini-2.5-flash' },
-          { name: chalk.dim('Ввести вручную...'), value: '__custom__' },
-        ],
-        default: cfg.summaryModel || DEFAULT_MODEL,
-      });
-      let model = m;
-      if (m === '__custom__') model = (await input({ message: 'ID модели Gemini:', default: cfg.summaryModel || DEFAULT_MODEL })).trim();
-      if (model) { cfg.summaryModel = model; saveConfig(cfg); console.log(chalk.green(`  Модель: ${model}`)); }
-    }
-  }
-}
-
 // ─── Настройки провайдера транскрипции ──────────────────────────────
 
 async function editProviderSettings(cfg) {
@@ -902,6 +797,12 @@ async function editProviderSettings(cfg) {
       cfg.provider = 'assembly'; saveConfig(cfg);
       console.log(chalk.green('  Провайдер: AssemblyAI'));
       console.log(chalk.dim('  Число спикеров спросит перед запуском (можно «не знаю»).'));
+      // «Авто» у AssemblyAI — определение языка: он выберет один язык на всю запись, и на
+      // созвоне с английскими кусками это бывает английский (README, «Провайдер транскрипции»).
+      if (optionsFromConfig(cfg).lang === 'auto') {
+        console.log(chalk.yellow('  Язык записи сейчас «авто»: AssemblyAI сам выберет один язык на всю запись.'));
+        console.log(chalk.dim('  Для русских созвонов надёжнее «Русский»: Настройки → Опции транскрипции.'));
+      }
     } else if (action === 'key') {
       const k = await input({ message: 'Ключ AssemblyAI:' });
       if (k.trim()) { cfg.assemblyKey = k.trim(); saveConfig(cfg); console.log(chalk.green('  Сохранено.')); }
@@ -909,27 +810,10 @@ async function editProviderSettings(cfg) {
   }
 }
 
-// ─── Переименование записей Meet на Диске ───────────────────────────
-async function editRenameDriveSetting(cfg) {
-  console.log();
-  console.log(chalk.dim('  После транскрипции переименовывает ИСХОДНУЮ запись на Google'));
-  console.log(chalk.dim('  Drive в имя транскрипта — только записи с дефолтным именем'));
-  console.log(chalk.dim('  (код встречи вида abc-defg-hij). Перед каждым — подтверждение.'));
-  console.log(chalk.dim('  Требует доступ «Редактор» у service-account на папку Meet'));
-  console.log(chalk.dim('  Recordings (расшаренная на «Просмотр» — переименовать не даст).'));
-  console.log(chalk.dim('  Лучшие имена выходят при включённом авто-саммари.'));
-  console.log();
-  const on = await yesNo('Включить переименование записей на Диске?', cfg.renameDriveSource);
-  cfg.renameDriveSource = on;
-  saveConfig(cfg);
-  console.log(chalk.green(`  ${on ? 'Включено' : 'Выключено'}.`));
-}
-
 // ─── Настройки ──────────────────────────────────────────────────────
 
 // Цикл, а не одно действие: после действия остаёмся в Настройках. Иначе главное меню тут же
-// очищало экран, и вывод действия — «Показать текущие», итог обновления, «Сохранено» — никто не
-// успевал прочитать. Ctrl+C внутри действия возвращает сюда же, Ctrl+C в самом списке — в главное
+// очищало экран, и вывод действия — «Показать текущие», «Сохранено» — никто не успевал прочитать. Ctrl+C внутри действия возвращает сюда же, Ctrl+C в самом списке — в главное
 // меню (ловит interactiveMenu).
 async function editSettings(cfg) {
   while (true) {
@@ -940,18 +824,14 @@ async function editSettings(cfg) {
       choices: [
         { name: '🔑  Изменить API-ключ Deepgram', value: 'key' },
         { name: `☁️   Провайдер транскрипции (${providerName(cfg.provider)})`, value: 'provider' },
-        { name: '🎚  Опции транскрипции', value: 'options' },
+        { name: `🎚  Опции транскрипции (${describeOptions({ ...optionsFromConfig(cfg), provider: cfg.provider })})`, value: 'options' },
         { name: hasSaKey() ? '🔄  Заменить SA-ключ Google Drive' : '📂  Добавить SA-ключ Google Drive', value: 'sa' },
         { name: `👤  Список спикеров (${(cfg.speakerNames||[]).length})`, value: 'speakers-list' },
-        { name: `🧠  Авто-саммари (${cfg.summaryEnabled ? 'вкл' : 'выкл'})`, value: 'summary' },
-        { name: `📛  Переименовывать запись Meet на Диске (${cfg.renameDriveSource ? 'вкл' : 'выкл'})`, value: 'rename-drive' },
-        { name: '📂  Сменить папку', value: 'dir' },
         { name: hasShortcut ? '🗑️   Удалить ярлык' : '🖥️   Добавить ярлык', value: 'shortcut' },
-        { name: '🔄  Обновить transcribe до последней версии', value: 'upgrade' },
         { name: '🔍  Показать текущие', value: 'show' },
         { name: '↩️   Назад', value: 'back' },
       ],
-      pageSize: 12,
+      pageSize: 8, // все пункты на экране, без прокрутки
     });
     if (action === 'back') return;
     try {
@@ -982,23 +862,13 @@ async function runSettingsAction(action, cfg, hasShortcut) {
     }
   } else if (action === 'speakers-list') {
     await editSpeakerNames(cfg);
-  } else if (action === 'summary') {
-    await editSummarySettings(cfg);
   } else if (action === 'provider') {
     await editProviderSettings(cfg);
   } else if (action === 'options') {
     await editTranscriptionOptions(cfg);
-  } else if (action === 'rename-drive') {
-    await editRenameDriveSetting(cfg);
-  } else if (action === 'dir') {
-    console.log(chalk.dim('  Открываю диалог...'));
-    const p = pickFolder(cfg.lastOutputDir || '');
-    if (p) { cfg.lastOutputDir = p; saveConfig(cfg); console.log(chalk.green(`  Папка: ${p}`)); }
   } else if (action === 'shortcut') {
     if (hasShortcut) removeShortcut() ? console.log(chalk.green('  Удален.')) : console.log(chalk.yellow('  Не найден.'));
     else createShortcut();
-  } else if (action === 'upgrade') {
-    await runUpgrade();
   } else if (action === 'show') {
     const key = cfg.apiKey || process.env.DEEPGRAM_API_KEY || '';
     const masked = key.length > 10 ? key.slice(0,6) + '...' + key.slice(-4) : key ? '***' : '';
@@ -1007,14 +877,12 @@ async function runSettingsAction(action, cfg, hasShortcut) {
     console.log(chalk.cyan('  ┌─ Окружение ─────────────────────'));
     console.log(chalk.cyan('  │') + ` API-ключ Deepgram:  ${key ? chalk.green('✓')+' '+masked : chalk.red('✗ не задан')}`);
     console.log(chalk.cyan('  │') + ` Провайдер:  ${cfg.provider === 'assembly' ? 'AssemblyAI'+(cfg.assemblyKey?'':chalk.red(' (нет ключа!)')) : 'Deepgram'}`);
-    console.log(chalk.cyan('  │') + ` Язык:      ${languageLabel({ ...optionsFromConfig(cfg), provider: cfg.provider, assemblyAutoLang: cfg.assemblyAutoLang === true })}`);
+    console.log(chalk.cyan('  │') + ` Язык:      ${languageLabel(optionsFromConfig(cfg).lang)}`);
     console.log(chalk.cyan('  │') + ` Спикеры:   ${cfg.speakers!==false?'да':'нет'}`);
     console.log(chalk.cyan('  │') + ` Склейка реплик: ${cfg.mergeUtterances!==false?'да':'нет'}`);
-    console.log(chalk.cyan('  │') + ` Числа цифрами:  ${cfg.numerals!==false?'да':'нет'}`);
-    console.log(chalk.cyan('  │') + ` Папка:     ${cfg.lastOutputDir||chalk.dim('рядом с файлом')}`);
+    console.log(chalk.cyan('  │') + ` Прошлая папка: ${cfg.lastOutputDir||chalk.dim('нет')}`);
     console.log(chalk.cyan('  │') + ` Ярлык:     ${shortcutExists()?chalk.green('✓ есть'):chalk.dim('нет')}`);
     console.log(chalk.cyan('  │') + ` SA-ключ Google Drive:   ${hasSaKey()?chalk.green('✓')+' '+getSaKeyPath():chalk.dim('нет')}`);
-    console.log(chalk.cyan('  │') + ` Авто-саммари: ${cfg.summaryEnabled?chalk.green('✓ вкл')+chalk.dim(' '+(cfg.summaryModel||'')):chalk.dim('выкл')}${cfg.summaryEnabled&&!cfg.geminiKey?chalk.red(' (нет ключа!)'):''}`);
     console.log(chalk.cyan('  │') + ` ffmpeg:    ${has('ffmpeg')?chalk.green('✓'):chalk.red('✗')}`);
     console.log(chalk.cyan('  │') + ` yt-dlp:    ${has('yt-dlp')?chalk.green('✓'):chalk.red('✗')}`);
     console.log(chalk.cyan('  │') + ` Конфиг:    ${CONFIG_PATH}`);
@@ -1156,9 +1024,6 @@ async function runQuickMode(sources, flags) {
   }
   if (opts.provider !== 'assembly' && !opts.apiKey) {
     return fail('Нужен ключ Deepgram: Настройки, флаг --api-key или переменная DEEPGRAM_API_KEY.');
-  }
-  if (flags.summary && !opts.summarize) {
-    return fail('Для --summary нужен ключ Gemini: Настройки → Авто-саммари.');
   }
 
   // Имена спикеров спрашиваем только по флагу и только у человека: скрипту отвечать некому.

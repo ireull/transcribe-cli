@@ -36,10 +36,8 @@ test('parseArgs: длинные флаги, в том числе в виде --�
 });
 
 test('parseArgs: пары --флаг / --no-флаг', () => {
-  assert.deepEqual(run('a.mp3', '--no-merge', '--no-speakers', '--no-summary').flags,
-    { merge: false, speakers: false, summary: false });
-  assert.deepEqual(run('a.mp3', '--merge', '--speakers', '--summary').flags,
-    { merge: true, speakers: true, summary: true });
+  assert.deepEqual(run('a.mp3', '--no-merge', '--no-speakers').flags, { merge: false, speakers: false });
+  assert.deepEqual(run('a.mp3', '--merge', '--speakers').flags, { merge: true, speakers: true });
 });
 
 test('parseArgs: несколько источников — по порядку', () => {

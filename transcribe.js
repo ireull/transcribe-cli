@@ -135,7 +135,8 @@ function downloadAudio(url, tmp) {
 // Язык: либо автоопределение, либо явный код (оба сразу слать нельзя).
 // diarize_model=latest — новый (v2) диаризатор; сам включает диаризацию и
 // НЕ комбинируется с legacy `diarize=true` (Deepgram отклонит запрос при обоих).
-// numerals: «двадцать три» → «23» (для русского поддержано в nova-3).
+// numerals: «двадцать три» → «23». При smart_format=true на вывод не влияет — числа цифрами
+// даёт уже он (замер 23.12.2026 на nova-3, русский); параметр остаётся для вызывающих.
 export function buildDeepgramParams({ model = 'nova-3', lang, autoLang, speakers, numerals }) {
   const params = new URLSearchParams({
     model, smart_format: 'true', punctuate: 'true', paragraphs: 'true', utterances: 'true',
@@ -212,7 +213,7 @@ export function detectedLanguage(data) {
     : channel.detected_language;
 }
 
-export function formatMarkdown(data, speakers, title = '', speakerNames = {}, merge = true, summary = '') {
+export function formatMarkdown(data, speakers, title = '', speakerNames = {}, merge = true) {
   const results = data?.results || {};
 
   // Диаризованный путь — единый сборщик из движка (один источник правды для
@@ -221,7 +222,7 @@ export function formatMarkdown(data, speakers, title = '', speakerNames = {}, me
     return assembleMarkdown({
       utterances: results.utterances,
       duration: data?.metadata?.duration || 0,
-      title, speakerNames, merge, summary,
+      title, speakerNames, merge,
       model: data?.metadata?.speechModel || '',
     });
   }
@@ -237,8 +238,6 @@ export function formatMarkdown(data, speakers, title = '', speakerNames = {}, me
     const m = Math.floor(s / 60); s %= 60;
     lines.push(`> Длительность: ${h ? h + ':' + String(m).padStart(2,'0') : m}:${String(s).padStart(2,'0')}`, '');
   }
-
-  if (summary) lines.push('## Краткое содержание', '', summary.trim(), '');
 
   const alt = results.channels?.[0]?.alternatives?.[0] || {};
   const paras = alt?.paragraphs?.paragraphs || [];
@@ -364,15 +363,16 @@ function noopSpinner() {
   return s;
 }
 
+// lang — код языка ('ru', 'en', …) или 'auto': провайдер определяет язык сам, один на всю запись
+// (Deepgram — detect_language, AssemblyAI — language_detection). Одна опция на оба провайдера.
 // AssemblyAI: speechModels/keyterms/replacements/extraReplacements — переопределения из конфига;
-// undefined — встроенный словарь (vocabulary.js, только для русского — см. transcribeToUtterances).
-// Язык: language_detection уходит, только если включены и autoLang, и assemblyAutoLang (замер
-// 06.12.2026 — README). Авто в UI без assemblyAutoLang — русский: cfg.lang при включённом авто
-// в UI не меняется и мог остаться от прошлого явного выбора. Без авто — явный lang (флаг -l).
+// undefined — встроенный словарь (vocabulary.js; уходит для русского и при 'auto' — см.
+// transcribeToUtterances).
 // quiet — без спиннера и итогового блока (тихий режим CLI `-q`, тесты). Спиннер и консоль тогда
 // молчат, поэтому ошибка, из-за которой транскрипта нет, приходит через onError(e), а
-// предупреждения (саммари не получилось, запись ушла на запасную модель) — через onWarning(text).
-export async function runTranscription(source, { speakers, lang, autoLang = false, numerals = true, merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, assemblyAutoLang = false, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, onError, onWarning, summarize, name = '', nameIsGeneric = false, quiet = false }) {
+// предупреждения (запись ушла на запасную модель, диаризация схлопнулась) — через onWarning(text).
+export async function runTranscription(source, { speakers, lang = 'ru', merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, onError, onWarning, name = '', quiet = false }) {
+  const auto = lang === 'auto';
   const tmp = makeTmp();
   const warn = (message) => { if (quiet) onWarning?.(message); else console.log(chalk.yellow(`  ${message}`)); };
   // Сигналы SIGINT/SIGTERM обрабатываются глобально в makeTmp — он почистит tmp
@@ -432,12 +432,11 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
       // только при сабмите). Уточнять постфактум нельзя: это вторая платная транскрипция.
       spinner.text = chalk.cyan(numSpeakers > 0 ? `AssemblyAI (${numSpeakers} спикеров)...` : 'AssemblyAI (транскрипт + спикеры)...');
       spinner.start();
-      const assemblyLang = autoLang && !assemblyAutoLang ? 'ru' : lang;
       if (Array.isArray(keyterms) && limitKeyterms(keyterms).length < keyterms.length) {
         warn(`Словарь: в запрос уйдёт ${limitKeyterms(keyterms).length} из ${keyterms.length} терминов — у AssemblyAI лимит 200 фраз до 6 слов, повторы и пустые выпадают.`);
       }
       const result = await transcribeToUtterances({
-        uploadUrl, lang: assemblyLang, detectLanguage: autoLang && assemblyAutoLang, diarization: true,
+        uploadUrl, lang, detectLanguage: auto, diarization: true,
         speakersExpected: numSpeakers, apiKey: assemblyKey,
         speechModels, keyterms, replacements, extraReplacements, pollIntervalMs,
         log: m => { spinner.text = chalk.cyan(`AssemblyAI: ${m}`); },
@@ -446,7 +445,7 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
       if (result.diarizationFallback) {
         warn('Диаризация не разделила реплики — таймстампы проставлены по абзацам, спикеры не размечены.');
       }
-      if (isRussianOnUniversal2(result.speechModel, result.language || assemblyLang)) {
+      if (isRussianOnUniversal2(result.speechModel, result.language || (auto ? '' : lang))) {
         warn(`Внимание: ${UNIVERSAL2_WARNING}`);
       }
       if (result.replacements && !quiet) {
@@ -463,9 +462,9 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
       }
       const mb = (statSync(audioPath).size / 1048576).toFixed(1);
       spinner.text = chalk.cyan(`Транскрибирую (${mb} MB)...`);
-      raw = await callDeepgram(audioPath, { model, lang, autoLang, speakers, numerals, apiKey });
+      raw = await callDeepgram(audioPath, { model, lang, autoLang: auto, speakers, numerals: true, apiKey });
       if (speakers && raw.results?.utterances) raw.results.utterances = splitBySpeaker(raw.results.utterances);
-      const detected = autoLang ? detectedLanguage(raw) : '';
+      const detected = auto ? detectedLanguage(raw) : '';
       spinner.succeed(detected ? `Транскрибировано · язык: ${detected}` : 'Транскрибировано');
     }
 
@@ -484,35 +483,12 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
       }
     }
 
-    // Авто-саммари (если включено и передан callback). Транскрипт не теряем:
-    // при любой ошибке саммари просто пропускаем и сохраняем без него.
-    let summaryPara = '';
-    if (summarize) {
-      const llmInput = formatMarkdown(raw, speakers, '', speakerNames, merge);
-      spinner.text = chalk.cyan('Делаю краткое содержание...');
-      spinner.start();
-      try {
-        const s = await summarize(llmInput);
-        summaryPara = s?.paragraph || '';
-        // Имя из саммари берём только когда своего осмысленного нет:
-        // дефолт Meet (nameIsGeneric) или fallback-имя 'transcript'.
-        if (s?.title && (nameIsGeneric || baseName === 'transcript')) {
-          baseName = sanitizeFilename(s.title);
-          title = s.title;
-        }
-        spinner.succeed('Краткое содержание готово');
-      } catch (e) {
-        spinner.fail(chalk.yellow(`Саммари пропущено: ${e.message}`));
-        if (quiet) onWarning?.(`Саммари пропущено: ${e.message}`);
-      }
-    }
-
     // Сохранение
     mkdirSync(outputDir, { recursive: true });
     let outPath = join(outputDir, `${baseName}.md`);
     let c = 1;
     while (existsSync(outPath)) { outPath = join(outputDir, `${baseName}_${c++}.md`); }
-    writeFileSync(outPath, formatMarkdown(raw, speakers, title, speakerNames, merge, summaryPara), 'utf-8');
+    writeFileSync(outPath, formatMarkdown(raw, speakers, title, speakerNames, merge), 'utf-8');
 
     // Итог
     if (!quiet) {

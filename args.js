@@ -14,7 +14,6 @@ export const FLAGS = [
   { key: 'merge', long: 'merge', negatable: true, help: 'склеивать подряд идущие реплики одного спикера' },
   { key: 'speakersExpected', long: 'speakers-expected', short: 'n', value: 'N', help: 'сколько спикеров в записи (только AssemblyAI)' },
   { key: 'rename', long: 'rename', short: 'r', help: 'после транскрипции спросить имена спикеров' },
-  { key: 'summary', long: 'summary', negatable: true, help: 'краткое содержание (нужен ключ Gemini в Настройках)' },
   { key: 'model', long: 'model', value: 'id', help: 'модель: у Deepgram одна, у AssemblyAI — список через запятую' },
   { key: 'outputDir', long: 'output-dir', short: 'o', value: 'папка', help: 'куда сохранить (иначе рядом с файлом, для ссылки — текущая папка)' },
   { key: 'name', long: 'name', value: 'имя', help: 'имя файла и заголовок (для одного источника)' },
