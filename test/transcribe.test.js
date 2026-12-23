@@ -6,7 +6,7 @@ import { join } from 'path';
 import {
   formatTs, sanitizeFilename, isUrl, getSpeakerPreviews, splitBySpeaker, limitSpeakers, speakerLabel,
   formatMarkdown, buildDeepgramParams, opusEncodeArgs,
-  runTranscription, callDeepgram, detectedLanguage,
+  runTranscription, callDeepgram, detectedLanguage, findWordGaps, suspiciousGaps,
 } from '../transcribe.js';
 import { assembleMarkdown } from '../engine.js';
 import { ASSEMBLY_KEYTERMS, DEEPGRAM_KEYTERMS } from '../vocabulary.js';
@@ -227,8 +227,8 @@ test('splitBySpeaker: без меток на словах реплика не м
 // ─── Число спикеров у Deepgram ──────────────────────────────────────────────
 // Подсказать число спикеров Deepgram нельзя, а лишних он находит часто: на записи двоих — трое,
 // и у третьего обрывки чужих фраз. limitSpeakers оставляет самых говорящих и раздаёт реплики
-// остальных. Правила выбраны замером 23.12.2026 на двух настоящих записях (55 серий лишних реплик,
-// сверка с принятыми расшифровками): «отдать предыдущему» верно в 62 % серий, эти правила — в 80 %.
+// остальных. Правила выбраны замером 23.12.2026 на 20 настоящих записях (234 серии лишних реплик,
+// сверка с принятыми расшифровками): «отдать предыдущему» верно в 52 % серий, эти правила — в 76 %.
 
 const u = (speaker, start, transcript) => ({ speaker, start, end: start + 1, transcript });
 const speakersOf = r => r.utterances.map(x => x.speaker);
@@ -254,7 +254,8 @@ test('limitSpeakers: остаются самые говорящие — по с�
   assert.equal(r.folded[0].id, 2);
   assert.equal(r.folded[0].words, 3);
   assert.ok(Math.abs(r.folded[0].share - 3 / 20) < 1e-9);
-  assert.deepEqual(speakersOf(r), [0, 0, 0, 0, 1]);
+  // Серия «Угу. / Да. / Так.» стоит на стыке двух спикеров и начинается с отклика слушателя.
+  assert.deepEqual(speakersOf(r), [0, 1, 1, 1, 1]);
 });
 
 // Реплика стоит между двумя репликами одного человека, но она не чужая: это хвост его же фразы.
@@ -314,13 +315,64 @@ test('limitSpeakers: законченная реплика на стыке дв�
   assert.deepEqual(speakersOf(r), [0, 0, 1]);
 });
 
-test('limitSpeakers: когда оставлено больше двух, собеседника не угадать — реплика уходит предыдущему', () => {
+// «Угу», «Понятно», «Да, …» на стыке — отклик слушателя: он дослушал и заговорил сам. Замер
+// 23.12.2026: 9 таких серий из 11 принадлежали следующему спикеру.
+test('limitSpeakers: отклик слушателя на стыке двух спикеров уходит тому, кто заговорил следом', () => {
+  for (const reply of ['Угу.', 'Понятно.', 'Да, конечно.', 'Окей', 'Серьёзно?', '— Ага.', 'Да-да.', 'Угу-угу, понял.', 'OK.']) {
+    const r = limitSpeakers([
+      u(0, 0, 'Вот так это и работает у нас в команде.'), u(2, 1, reply),
+      u(1, 2, 'А что с остальными задачами по плану на эту неделю?'),
+    ], 2);
+    assert.deepEqual(speakersOf(r), [0, 1, 1], reply);
+  }
+});
+
+test('limitSpeakers: отклик слушателя — только первое слово серии, а не любое слово в ней', () => {
+  const r = limitSpeakers([
+    u(0, 0, 'Вот так это и работает у нас в команде.'), u(2, 1, 'Это понятно.'),
+    u(1, 2, 'А что с остальными задачами по плану на эту неделю?'),
+  ], 2);
+  assert.deepEqual(speakersOf(r), [0, 0, 1]);
+});
+
+test('limitSpeakers: отклик слушателя ищется в первой реплике серии, а не в следующих', () => {
+  const r = limitSpeakers([
+    u(0, 0, 'Вот так это и работает у нас в команде.'), u(2, 1, 'Вот так.'), u(2, 2, 'Угу.'),
+    u(1, 3, 'А что с остальными задачами по плану на эту неделю?'),
+  ], 2);
+  assert.deepEqual(speakersOf(r), [0, 0, 0, 1]);
+});
+
+// Продолжение чужой фразы важнее: «да» со строчной после незаконченной реплики — её хвост.
+test('limitSpeakers: слово слушателя, которое продолжает фразу предыдущего, остаётся у него', () => {
+  const r = limitSpeakers([
+    u(0, 0, 'Мы это обсуждали и решили, что'), u(2, 1, 'да, так и сделаем.'),
+    u(1, 2, 'А что с остальными задачами по плану на эту неделю?'),
+  ], 2);
+  assert.deepEqual(speakersOf(r), [0, 0, 1]);
+});
+
+// Троих и больше: собеседник — тот из оставленных, кто говорил перед этим (замер 23.12.2026:
+// верно в 57 % таких серий, «отдать предыдущему» — в 35 %).
+test('limitSpeakers: оставлено больше двух — реплика посреди чужой речи уходит недавнему собеседнику', () => {
+  const r = limitSpeakers([
+    u(1, 0, 'У меня вопрос по второму пункту отчёта.'),
+    u(0, 1, 'Начнём с отчёта за неделю, он довольно длинный.'), u(3, 2, 'Ага.'),
+    u(0, 3, 'Продолжаю, слушайте внимательно дальше.'),
+    u(2, 4, 'И у меня тоже есть один вопрос, даже два вопроса сразу, если можно.'),
+  ], 3);
+  // «Ага.» — тому, кто говорил перед этим, а не третьему, хотя третий говорит больше.
+  assert.deepEqual(speakersOf(r), [0, 1, 0, 1, 2]);
+});
+
+test('limitSpeakers: оставлено больше двух, а до реплики говорил только один — она уходит первому, кто заговорит после', () => {
   const r = limitSpeakers([
     u(0, 0, 'Начнём с отчёта за неделю, он довольно длинный.'), u(3, 1, 'Ага.'),
     u(0, 2, 'Продолжаю, слушайте внимательно дальше.'),
-    u(1, 3, 'У меня вопрос по второму пункту отчёта.'), u(2, 4, 'И у меня тоже есть один вопрос.'),
+    u(1, 3, 'У меня вопрос по второму пункту отчёта.'),
+    u(2, 4, 'И у меня тоже есть один вопрос, даже два вопроса сразу, если можно.'),
   ], 3);
-  assert.deepEqual(speakersOf(r), [0, 0, 0, 1, 2]);
+  assert.deepEqual(speakersOf(r), [0, 1, 0, 1, 2]);
 });
 
 test('limitSpeakers: лишняя реплика в самом начале уходит следующему, в самом конце — предыдущему', () => {
@@ -351,9 +403,9 @@ test('limitSpeakers: оставшиеся спикеры нумеруются п
   const extra = { ...u(1, 1, 'Угу.'), words: [word('Угу.', 1, 1)] };
   const list = [first, extra, u(0, 2, 'Здравствуйте, я готов, давайте начнём.')];
   const r = limitSpeakers(list, 2);
-  assert.deepEqual(speakersOf(r), [0, 0, 1]); // были 2, 1, 0
+  assert.deepEqual(speakersOf(r), [0, 1, 1]); // были 2, 1, 0
   assert.deepEqual(r.utterances[0].words.map(w => w.speaker), [0]);
-  assert.deepEqual(r.utterances[1].words.map(w => w.speaker), [0]);
+  assert.deepEqual(r.utterances[1].words.map(w => w.speaker), [1]);
   assert.equal(first.speaker, 2); // вход не тронут
   assert.equal(extra.words[0].speaker, 1);
   assert.equal(list.length, 3);
@@ -364,7 +416,7 @@ test('limitSpeakers: буквенные метки не перенумеровы
     u('C', 0, 'Добрый день, начинаем встречу прямо сейчас.'), u('B', 1, 'Угу.'),
     u('A', 2, 'Здравствуйте, я готов, давайте начнём.'),
   ], 2);
-  assert.deepEqual(speakersOf(r), ['C', 'C', 'A']);
+  assert.deepEqual(speakersOf(r), ['C', 'A', 'A']);
 });
 
 // Функция экспортируется, и сюда может прийти не только целое из -n. Падать ей нельзя: в пайплайне
@@ -374,8 +426,8 @@ test('limitSpeakers: дробное число — как целое, меньш
     u(0, 0, 'Расскажу подробно, как мы готовим резюме под каждую вакансию.'), u(2, 5, 'Угу.'),
     u(1, 8, 'Понял, а сколько времени уходит на одну вакансию?'),
   ];
-  assert.deepEqual(speakersOf(limitSpeakers(list, 2.9)), [0, 0, 1]);
-  assert.deepEqual(speakersOf(limitSpeakers(list, '2')), [0, 0, 1]);
+  assert.deepEqual(speakersOf(limitSpeakers(list, 2.9)), [0, 1, 1]);
+  assert.deepEqual(speakersOf(limitSpeakers(list, '2')), [0, 1, 1]);
   for (const bad of [0.5, -1, NaN, null, undefined, '2x', Infinity]) {
     assert.strictEqual(limitSpeakers(list, bad).utterances, list, String(bad));
   }
@@ -393,6 +445,17 @@ test('limitSpeakers: реплика без метки спикера и нест
   const odd = limitSpeakers([{ speaker: 0, transcript: 42 }, { speaker: 1 }, u(2, 1, 'Привет, это я.'), u(3, 2, 'Да.')], 2);
   assert.equal(odd.found, 4);
   assert.equal(new Set(speakersOf(odd)).size, 2);
+});
+
+// Реплика без метки спикера — тоже спикер (см. тест выше). Собеседником он должен находиться и
+// тогда, когда впервые заговорит уже после лишней реплики.
+test('limitSpeakers: собеседник без метки спикера, который заговорит только после реплики, находится', () => {
+  const r = limitSpeakers([
+    u(0, 0, 'Расскажу подробно, как мы готовим резюме под каждую вакансию.'), u(2, 1, 'Ага.'),
+    u(0, 2, 'Продолжаю, слушайте внимательно дальше, это важно.'),
+    { start: 3, end: 4, transcript: 'Понял, а сколько времени уходит на одну вакансию обычно?' },
+  ], 2);
+  assert.deepEqual(speakersOf(r), [0, undefined, 0, undefined]);
 });
 
 test('limitSpeakers: один спикер — вся запись его', () => {
@@ -475,6 +538,9 @@ test('buildDeepgramParams: словарь уходит повторами keyter
   // Внешний вызывающий может передать null или не массив — это «без словаря», а не падение.
   assert.deepEqual(buildDeepgramParams({ ...base, keyterms: null }).getAll('keyterm'), []);
   assert.deepEqual(buildDeepgramParams({ ...base, keyterms: 'Claude' }).getAll('keyterm'), []);
+  // Словарь вместе с автоопределением языка не уходит никогда, кто бы ни вызывал: с ним Deepgram
+  // молча теряет минуты записи (см. тест deepgramKeyterms про автоопределение).
+  assert.deepEqual(buildDeepgramParams({ ...base, autoLang: true, keyterms: ['Claude'] }).getAll('keyterm'), []);
 });
 
 test('opusEncodeArgs: hq (диаризация) — 128k, без принудительного mono', () => {
@@ -728,15 +794,17 @@ async function withDeepgramStub(respond, body) {
 
 const plainOk = () => httpResp(200, { metadata: { duration: 4 }, results: { channels: [{ alternatives: [{ transcript: 'Привет.' }] }] } });
 
-// Встроенный словарь собран по русским созвонам, поэтому уходит для русского и при автоопределении;
-// свой список из конфига — при любом языке, пустой — не слать.
-test('runTranscription: Deepgram — встроенный словарь для русского и авто, свой список — как есть', async () => {
+// Встроенный словарь собран по русским созвонам, поэтому уходит только для явно заданного русского;
+// свой список из конфига — при любом заданном языке, пустой — не слать. При автоопределении языка
+// словарь не уходит вовсе: с ним Deepgram молча терял минуты записи.
+test('runTranscription: Deepgram — встроенный словарь для русского, свой список — как есть, при авто — никакого', async () => {
   await withDeepgramStub(plainOk, async ({ dir, audio, urls }) => {
     const base = { speakers: false, apiKey: 'k', outputDir: dir, quiet: true };
     const sent = async (opts) => { await runTranscription(audio, { ...base, ...opts }); return urls.at(-1).searchParams.getAll('keyterm'); };
     assert.deepEqual(await sent({ lang: 'ru' }), DEEPGRAM_KEYTERMS);
     assert.deepEqual(await sent({ lang: 'ru-RU' }), DEEPGRAM_KEYTERMS);
-    assert.deepEqual(await sent({ lang: 'auto' }), DEEPGRAM_KEYTERMS);
+    assert.deepEqual(await sent({ lang: 'auto' }), []);
+    assert.deepEqual(await sent({ lang: 'auto', keyterms: ['Свой термин'] }), []);
     assert.deepEqual(await sent({ lang: 'en' }), []);
     assert.deepEqual(await sent({ lang: 'en', keyterms: [' Свой термин ', 'Свой термин', '', 7] }), ['Свой термин']);
     assert.deepEqual(await sent({ lang: 'ru', keyterms: [] }), []);
@@ -751,14 +819,14 @@ test('runTranscription: Deepgram отклонил словарь по лимит
   const warnings = [];
   await withDeepgramStub(n => (n === 1 ? httpResp(400, KEYTERM_LIMIT_BODY) : plainOk()), async ({ dir, audio, urls }) => {
     const out = await runTranscription(audio, {
-      speakers: false, lang: 'auto', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w),
+      speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w),
     });
     assert.ok(out);
     assert.match(readFileSync(out, 'utf-8'), /Привет\./);
     assert.equal(urls.length, 2);
     assert.ok(urls[0].searchParams.getAll('keyterm').length > 0);
     assert.deepEqual(urls[1].searchParams.getAll('keyterm'), []);
-    assert.equal(urls[1].searchParams.get('detect_language'), 'true'); // остальные параметры те же
+    assert.equal(urls[1].searchParams.get('language'), 'ru'); // остальные параметры те же
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /Словарь терминов не поместился/);
     assert.doesNotMatch(warnings[0], /deepgramKeyterms/); // встроенный список — править нечего
@@ -869,6 +937,26 @@ test('runTranscription: среди лишних крупный спикер — 
   });
 });
 
+// Свой словарь в конфиге и язык «авто»: словарь не уходит, и об этом надо сказать — иначе человек
+// считает, что его список работает. Встроенный список молчит: его никто не настраивал.
+test('runTranscription: свой словарь при автоопределении языка не уходит — с предупреждением', async () => {
+  const warnings = [];
+  await withDeepgramStub(plainOk, async ({ dir, audio, urls }) => {
+    const base = { speakers: false, lang: 'auto', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) };
+    assert.ok(await runTranscription(audio, { ...base, keyterms: ['Свой термин'] }));
+    assert.deepEqual(urls[0].searchParams.getAll('keyterm'), []);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Словарь терминов не отправлен/);
+    assert.match(warnings[0], /язык/);
+    warnings.length = 0;
+    assert.ok(await runTranscription(audio, base));                       // встроенный — без предупреждения
+    assert.ok(await runTranscription(audio, { ...base, keyterms: [] }));  // выключенный — тоже
+    // Другая модель словарь не принимает при любом языке — совет «задайте язык» был бы неправдой.
+    assert.ok(await runTranscription(audio, { ...base, keyterms: ['Свой термин'], model: 'nova-2' }));
+    assert.deepEqual(warnings, []);
+  });
+});
+
 // Повтор без словаря — только для отказа из-за словаря. Любая другая ошибка Deepgram (баланс,
 // сервер, сеть) идёт обычным путём: без второго аплоада и без слов про словарь.
 test('runTranscription: ошибка Deepgram не про словарь — без повтора и без предупреждения о словаре', async () => {
@@ -895,7 +983,7 @@ test('runTranscription: Deepgram отклонил словарь по друго
   const refuse = { err_code: 'Bad Request', err_msg: 'Bad Request: `keyterm` is not available for this language.' };
   await withDeepgramStub(n => (n === 1 ? httpResp(400, refuse) : plainOk()), async ({ dir, audio, urls }) => {
     const out = await runTranscription(audio, {
-      speakers: false, lang: 'auto', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w),
+      speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w),
     });
     assert.ok(out);
     assert.equal(urls.length, 2);
@@ -912,6 +1000,269 @@ test('runTranscription: запрос без словаря не повторяе
     const out = await runTranscription(audio, { speakers: false, lang: 'en', apiKey: 'k', outputDir: dir, quiet: true });
     assert.equal(out, null);
     assert.equal(urls.length, 1);
+  });
+});
+
+// ─── Провалы в ответе Deepgram со словарём ──────────────────────────────────
+// Замер 23.12.2026: со словарём Deepgram молча вернул пустыми 9 минут обычной речи из 45, а со
+// списком покороче те же минуты пришли прореженными — паузы без слов 99, 58, 58 и 31 с. В ответе
+// об этом ничего не говорит. Обычные паузы короче: в 20 записях без словаря (617 минут) самая
+// длинная — 45 с, а пауз от 20 с набиралось не больше 50 с на запись.
+
+// Слова через каждые две секунды на отрезках [от, до).
+const spoken = (...ranges) => ranges.flatMap(([from, to]) => {
+  const words = [];
+  for (let t = from; t < to; t += 2) words.push({ word: 'слово', start: t, end: t + 1 });
+  return words;
+});
+
+test('findWordGaps: паузы без слов от 20 секунд — между словами, до первого и после последнего', () => {
+  assert.deepEqual(findWordGaps(spoken([0, 600]), 600), []);
+  assert.deepEqual(findWordGaps(spoken([0, 100], [130, 200]), 200), [{ start: 99, end: 130 }]);
+  assert.deepEqual(findWordGaps(spoken([0, 100], [118, 200]), 200), []);              // 19 секунд — не пауза
+  assert.deepEqual(findWordGaps(spoken([0, 100], [119, 200]), 200), [{ start: 99, end: 119 }]); // ровно 20
+  assert.deepEqual(findWordGaps(spoken([40, 100]), 160), [{ start: 0, end: 40 }, { start: 99, end: 160 }]);
+  assert.deepEqual(findWordGaps([], 90), [{ start: 0, end: 90 }]);                    // слов нет вовсе
+  assert.deepEqual(findWordGaps([], 0), []);
+  assert.deepEqual(findWordGaps(undefined, undefined), []);
+});
+
+test('findWordGaps: слово без времени пропускается, без конца — считается мгновенным, перекрытия не дают ложной паузы', () => {
+  assert.deepEqual(findWordGaps([{ start: 0, end: 5 }, { start: 'x' }, null, { start: 30 }], 31), [{ start: 5, end: 30 }]);
+  assert.deepEqual(findWordGaps([{ start: 0 }, { start: 25 }], 26), [{ start: 0, end: 25 }]);
+  // Длинное слово перекрывает следующее: конец речи — самый поздний из концов, а не конец последнего слова.
+  assert.deepEqual(findWordGaps([{ start: 0, end: 50 }, { start: 10, end: 12 }, { start: 60, end: 61 }], 61), []);
+});
+
+test('suspiciousGaps: одна пауза от минуты или пауз на две минуты в сумме — иначе это обычная речь', () => {
+  const total = gaps => gaps.reduce((sum, g) => sum + g.end - g.start, 0);
+  assert.deepEqual(suspiciousGaps(spoken([0, 100], [146, 400]), 400), []);            // 47 с — так молчат и люди
+  assert.equal(total(suspiciousGaps(spoken([0, 100], [160, 400]), 400)), 61);         // минута подряд
+  assert.deepEqual(suspiciousGaps(spoken([0, 100], [128, 200], [224, 400]), 400), []); // 29 + 25 — мало
+  // Прореженный ответ: 59 + 59 + 31 = 149 секунд, хотя ни одна пауза не дотянула до минуты.
+  const thinned = suspiciousGaps(spoken([0, 100], [158, 200], [258, 300], [330, 400]), 400);
+  assert.equal(thinned.length, 3);
+  assert.equal(total(thinned), 149);
+  assert.equal(total(suspiciousGaps([], 90)), 90);                                    // пустой ответ на полторы минуты
+  assert.deepEqual(suspiciousGaps([], 30), []);
+});
+
+test('suspiciousGaps: пороги — ровно минута подряд и ровно две минуты в сумме', () => {
+  const total = gaps => gaps.reduce((sum, g) => sum + g.end - g.start, 0);
+  assert.equal(total(suspiciousGaps(spoken([0, 100], [159, 400]), 400)), 60);
+  assert.deepEqual(suspiciousGaps(spoken([0, 100], [158, 400]), 400), []);            // 59 секунд
+  assert.equal(total(suspiciousGaps(spoken([0, 100], [139, 200], [240, 300], [339, 400]), 400)), 120);
+  assert.deepEqual(suspiciousGaps(spoken([0, 100], [139, 200], [240, 300], [338, 400]), 400), []); // 119 в сумме
+});
+
+const spokenResp = (duration, text, ...ranges) => httpResp(200, {
+  metadata: { duration },
+  results: { channels: [{ alternatives: [{ transcript: text, words: spoken(...ranges) }] }] },
+});
+
+test('runTranscription: в ответе со словарём провал — запись распознаётся ещё раз без словаря, в файл идёт полный ответ', async () => {
+  const warnings = [];
+  const respond = n => (n === 1
+    ? spokenResp(1800, 'Ответ со словарём и провалом.', [0, 600], [1200, 1800])
+    : spokenResp(1800, 'Полный ответ без словаря.', [0, 1800]));
+  await withDeepgramStub(respond, async ({ dir, audio, urls }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) });
+    assert.match(readFileSync(out, 'utf-8'), /Полный ответ без словаря\./);
+    assert.equal(urls.length, 2);
+    assert.ok(urls[0].searchParams.getAll('keyterm').length > 0);
+    assert.deepEqual(urls[1].searchParams.getAll('keyterm'), []);
+    assert.equal(urls[1].searchParams.get('language'), 'ru'); // остальные параметры те же
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Словарь терминов для этой записи отключён/);
+    assert.match(warnings[0], /09:59/);   // где провал
+    assert.match(warnings[0], /20:00/);
+  });
+});
+
+// Долгая тишина бывает и настоящей (ждали участника, перерыв). Тогда и без словаря слов там нет —
+// остаётся первый ответ: в нём термины исправлены.
+test('runTranscription: пауза настоящая — после проверки остаётся ответ со словарём, без предупреждения', async () => {
+  const warnings = [];
+  const respond = n => (n === 1
+    ? spokenResp(1800, 'Ответ со словарём.', [0, 600], [1200, 1800])
+    : spokenResp(1800, 'Ответ без словаря.', [0, 600], [1200, 1800]));
+  await withDeepgramStub(respond, async ({ dir, audio, urls }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) });
+    assert.match(readFileSync(out, 'utf-8'), /Ответ со словарём\./);
+    assert.equal(urls.length, 2);
+    assert.deepEqual(warnings, []);
+  });
+});
+
+test('runTranscription: пара слов в паузе без словаря — ещё не речь, остаётся ответ со словарём', async () => {
+  const respond = n => (n === 1
+    ? spokenResp(1800, 'Ответ со словарём.', [0, 600], [1200, 1800])
+    : spokenResp(1800, 'Ответ без словаря.', [0, 600], [900, 920], [1200, 1800]));  // 10 слов за 10 минут
+  await withDeepgramStub(respond, async ({ dir, audio }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true });
+    assert.match(readFileSync(out, 'utf-8'), /Ответ со словарём\./);
+  });
+});
+
+test('runTranscription: порог речи на месте паузы — 20 слов в ответе без словаря', async () => {
+  const run = async (to) => {
+    let text;
+    const respond = n => (n === 1
+      ? spokenResp(1800, 'Ответ со словарём.', [0, 600], [1200, 1800])
+      : spokenResp(1800, 'Ответ без словаря.', [0, 600], [900, to], [1200, 1800]));
+    await withDeepgramStub(respond, async ({ dir, audio }) => {
+      text = readFileSync(await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true }), 'utf-8');
+    });
+    return text;
+  };
+  assert.match(await run(940), /Ответ без словаря\./);  // 20 слов
+  assert.match(await run(938), /Ответ со словарём\./);  // 19 слов
+});
+
+test('runTranscription: без словаря в запросе паузы не перепроверяются', async () => {
+  const hole = () => spokenResp(1800, 'Ответ с долгой паузой.', [0, 600], [1200, 1800]);
+  await withDeepgramStub(hole, async ({ dir, audio, urls }) => {
+    const base = { speakers: false, apiKey: 'k', outputDir: dir, quiet: true };
+    assert.ok(await runTranscription(audio, { ...base, lang: 'auto' }));
+    assert.ok(await runTranscription(audio, { ...base, lang: 'ru', keyterms: [] }));
+    assert.ok(await runTranscription(audio, { ...base, lang: 'en' }));
+    assert.equal(urls.length, 3); // по одному запросу на запуск
+  });
+});
+
+test('runTranscription: обычные паузы в ответе со словарём второго запроса не стоят', async () => {
+  await withDeepgramStub(() => spokenResp(1800, 'Обычная запись.', [0, 600], [646, 1800]), async ({ dir, audio, urls }) => {
+    assert.ok(await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true }));
+    assert.equal(urls.length, 1);
+  });
+});
+
+// Проверка не должна стоить транскрипта: он уже получен и оплачен.
+test('runTranscription: проверка без словаря не удалась — остаётся первый ответ и предупреждение', async () => {
+  const warnings = [];
+  const respond = n => (n === 1 ? spokenResp(1800, 'Ответ со словарём и паузой.', [0, 600], [1200, 1800]) : httpResp(402, { err_msg: 'Insufficient funds' }));
+  await withDeepgramStub(respond, async ({ dir, audio, urls }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) });
+    assert.match(readFileSync(out, 'utf-8'), /Ответ со словарём и паузой\./);
+    assert.equal(urls.length, 2);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /нет слов/);
+    assert.match(warnings[0], /09:59/);
+    assert.match(warnings[0], /проверить без словаря не удалось/);
+  });
+});
+
+test('runTranscription: сбой в самой проверке пауз не теряет транскрипт', async () => {
+  const warnings = [];
+  const broken = () => httpResp(200, { metadata: { duration: 1800 }, results: { channels: [{ alternatives: [{ transcript: 'Ответ со странными словами.', words: 5 }] }] } });
+  await withDeepgramStub(broken, async ({ dir, audio, urls }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) });
+    assert.match(readFileSync(out, 'utf-8'), /Ответ со странными словами\./);
+    assert.equal(urls.length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Проверка расшифровки на пропуски не сработала/);
+  });
+});
+
+// Второй ответ берём, только если он не хуже первого в целом: ответ без словаря, в котором слов
+// меньше, чем в ответе с провалом, сам неполный.
+test('runTranscription: ответ без словаря сам неполный — остаётся первый, с предупреждением', async () => {
+  const warnings = [];
+  const respond = n => (n === 1
+    ? spokenResp(1800, 'Ответ со словарём и паузой.', [0, 600], [1200, 1800])
+    : spokenResp(1800, 'Обрывок без словаря.', [900, 960]));  // 30 слов на месте паузы и больше ничего
+  await withDeepgramStub(respond, async ({ dir, audio }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) });
+    assert.match(readFileSync(out, 'utf-8'), /Ответ со словарём и паузой\./);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /нет слов с 09:59 по 20:00/);
+    assert.match(warnings[0], /без словаря ответ ещё короче/);
+  });
+});
+
+test('runTranscription: в ответе без словаря своя долгая пауза — он берётся, но о паузе сказано', async () => {
+  const warnings = [];
+  const respond = n => (n === 1
+    ? spokenResp(1800, 'Ответ со словарём и провалом.', [0, 600], [1200, 1800])
+    : spokenResp(1800, 'Ответ без словаря с другой паузой.', [0, 300], [600, 1800]));
+  await withDeepgramStub(respond, async ({ dir, audio }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) });
+    assert.match(readFileSync(out, 'utf-8'), /Ответ без словаря с другой паузой\./);
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0], /Словарь терминов для этой записи отключён/);
+    assert.match(warnings[1], /без словаря тоже есть отрезки без слов: с 04:59 по 10:00 \(5 мин\)/);
+  });
+});
+
+// Прореженный ответ: пауз несколько, в сообщении — первые две и сколько ещё, плюс общая длина.
+test('runTranscription: несколько пауз — в предупреждении первые две, число остальных и общая длина', async () => {
+  const warnings = [];
+  const respond = n => (n === 1
+    ? spokenResp(400, 'Прореженный ответ.', [0, 100], [158, 200], [258, 300], [330, 400])
+    : spokenResp(400, 'Полный ответ.', [0, 400]));
+  await withDeepgramStub(respond, async ({ dir, audio }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: w => warnings.push(w) });
+    assert.match(readFileSync(out, 'utf-8'), /Полный ответ\./);
+    assert.ok(warnings[0].includes('с 01:39 по 02:38, с 03:19 по 04:18 и ещё в 1 месте (2,5 мин)'), warnings[0]);
+  });
+});
+
+// После отказа из-за словаря запись уже распознана без него: проверять такой ответ на паузы
+// незачем — третьего платного запроса быть не должно.
+test('runTranscription: ответ после отказа из-за словаря на паузы не перепроверяется', async () => {
+  const respond = n => (n === 1 ? httpResp(400, KEYTERM_LIMIT_BODY) : spokenResp(1800, 'Ответ с долгой паузой.', [0, 600], [1200, 1800]));
+  await withDeepgramStub(respond, async ({ dir, audio, urls }) => {
+    assert.ok(await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true }));
+    assert.equal(urls.length, 2);
+  });
+});
+
+test('runTranscription: перепроверка пауз со спикерами — реплики берутся из выбранного ответа', async () => {
+  const withUtterances = (text, ...ranges) => httpResp(200, {
+    metadata: { duration: 1800 },
+    results: { channels: [{ alternatives: [{ transcript: text, words: spoken(...ranges) }] }], utterances: [{ speaker: 0, start: 0, end: 5, transcript: text }] },
+  });
+  const respond = n => (n === 1 ? withUtterances('Ответ со словарём и провалом.', [0, 600], [1200, 1800]) : withUtterances('Полный ответ без словаря.', [0, 1800]));
+  await withDeepgramStub(respond, async ({ dir, audio }) => {
+    const out = await runTranscription(audio, { speakers: true, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: () => {} });
+    const md = readFileSync(out, 'utf-8');
+    assert.match(md, /Полный ответ без словаря\./);
+    assert.doesNotMatch(md, /провалом/);
+  });
+});
+
+// Тихий режим: ядро само в консоль не пишет. В обычном — про настоящую паузу есть строка.
+test('runTranscription: о перепроверке настоящей паузы сказано только в обычном режиме', async () => {
+  const run = async (quiet) => {
+    const origLog = console.log;
+    const printed = [];
+    console.log = (...a) => printed.push(a.join(' '));
+    try {
+      const same = () => spokenResp(1800, 'Ответ с настоящей паузой.', [0, 600], [1200, 1800]);
+      await withDeepgramStub(same, async ({ dir, audio }) => {
+        await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet });
+      });
+    } finally {
+      console.log = origLog;
+    }
+    return printed;
+  };
+  assert.deepEqual(await run(true), []);
+  const loud = await run(false);
+  assert.ok(loud.some(l => l.includes('с 09:59 по 20:00 (10 мин)') && l.includes('без словаря там тоже тихо')), loud.join('\n'));
+});
+
+// Обработчик предупреждений — чужой код. Его сбой не должен стоить уже оплаченного транскрипта.
+test('runTranscription: сбой в onWarning не теряет транскрипт', async () => {
+  const boom = () => { throw new Error('обработчик упал'); };
+  await withDeepgramStub(plainOk, async ({ dir, audio }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'auto', keyterms: ['Свой термин'], apiKey: 'k', outputDir: dir, quiet: true, onWarning: boom });
+    assert.match(readFileSync(out, 'utf-8'), /Привет\./);
+  });
+  const respond = n => (n === 1 ? spokenResp(1800, 'Ответ со словарём и провалом.', [0, 600], [1200, 1800]) : spokenResp(1800, 'Полный ответ без словаря.', [0, 1800]));
+  await withDeepgramStub(respond, async ({ dir, audio }) => {
+    const out = await runTranscription(audio, { speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true, onWarning: boom });
+    assert.match(readFileSync(out, 'utf-8'), /Полный ответ без словаря\./);
   });
 });
 
@@ -1112,11 +1463,11 @@ test('runTranscription: AssemblyAI — для русского stt-3-7 и сло
   assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
   assert.equal(calls.submitBody.language_code, 'ru');
   assert.ok(!('language_detection' in calls.submitBody));
-  // Модель в шапке; обрывок «Да в» ушёл к фразе A (спикер остался один — метка не печатается),
-  // замены применены.
+  // Модель в шапке; реплики stt-3-7 остаются как есть — «Да в» у своего спикера; замены применены.
   assert.match(md, /^# a\n\n> Длительность: 1:05\n\n> Модель: assemblyai-stt-3-7\n\n/);
-  assert.match(md, /\*\*\[00:00\]\*\*\nНу что, как там Claude\? Да в Offer Studio всё есть, проверь\.\n/);
-  assert.ok(!md.includes('Speaker B'));
+  assert.match(md, /\*\*Speaker A\*\* \[00:00\]\nНу что, как там Claude\?\n/);
+  assert.match(md, /\*\*Speaker B\*\* \[00:02\]\nДа в\n/);
+  assert.match(md, /\*\*Speaker A\*\* \[00:02\]\nOffer Studio всё есть, проверь\.\n/);
 });
 
 // lang: 'auto' — язык определяет AssemblyAI. Определению тоже нужна stt-3-7 (иначе русский уйдёт

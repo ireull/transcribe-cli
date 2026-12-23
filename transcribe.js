@@ -7,7 +7,7 @@ import chalk from 'chalk';
 import ora from 'ora';
 import {
   DIRECT_AUDIO, MIME_MAP, convertToOpus, assembleMarkdown, transcribeToUtterances, uploadForAssembly,
-  isRussianOnUniversal2, UNIVERSAL2_WARNING,
+  isRussianOnUniversal2, UNIVERSAL2_WARNING, formatTs,
 } from './engine.js';
 import { compileReplacements, deepgramKeyterms, limitKeyterms } from './vocabulary.js';
 import { fetchWithTimeout, withRetry } from './http.js';
@@ -139,7 +139,9 @@ function downloadAudio(url, tmp) {
 // даёт уже он (замер 23.12.2026 на nova-3, русский); параметр остаётся для вызывающих.
 // keyterms — словарь терминов: по параметру keyterm на термин (запятые и переводы строк внутри
 // одного параметра Deepgram молча считает одним термином). Его понимает только nova-3 — любая
-// другая модель отвечает 400, поэтому с ней словарь не шлём.
+// другая модель отвечает 400, поэтому с ней словарь не шлём. И никогда не шлём вместе с
+// автоопределением языка: в этом сочетании Deepgram молча теряет минуты записи (замер
+// 23.12.2026 — см. deepgramKeyterms в vocabulary.js).
 export function buildDeepgramParams({ model = 'nova-3', lang, autoLang, speakers, numerals, keyterms = [] }) {
   const params = new URLSearchParams({
     model, smart_format: 'true', punctuate: 'true', paragraphs: 'true', utterances: 'true',
@@ -148,7 +150,7 @@ export function buildDeepgramParams({ model = 'nova-3', lang, autoLang, speakers
   else params.set('language', lang);
   if (speakers) params.set('diarize_model', 'latest');
   if (numerals) params.set('numerals', 'true');
-  if (/^nova-3/.test(model) && Array.isArray(keyterms)) for (const term of keyterms) params.append('keyterm', term);
+  if (/^nova-3/.test(model) && !autoLang && Array.isArray(keyterms)) for (const term of keyterms) params.append('keyterm', term);
   return params;
 }
 
@@ -318,9 +320,10 @@ export function splitBySpeaker(utterances = []) {
 // Подсказать число спикеров Deepgram нельзя, а лишних он находит часто: на записи двоих — трое, и
 // у третьего обрывки чужих фраз да отдельные «угу». Когда число известно, оставляем самых
 // говорящих, а реплики остальных раздаём. Кому — решают правила ниже; они выбраны замером
-// 23.12.2026 на двух созвонах вдвоём (55 серий лишних реплик, сверка с уже принятыми
-// расшифровками): «отдать предыдущему» совпало в 62 % серий (57 % слов), эти правила — в 80 %
-// (85 % слов). Почти весь выигрыш даёт правило про собеседника; лишние реплики там — 2–4 % слов.
+// 23.12.2026 на 20 записях (617 минут, от двух до четырёх человек; 234 серии лишних реплик,
+// сверка с уже принятыми расшифровками): «отдать предыдущему» совпало в 52 % серий, эти правила —
+// в 76 % (на записях, которые при подборе правил не смотрели, — 75 %). Больше всего дают правило
+// про собеседника и правило про отклик слушателя; лишние реплики — 2–4 % слов записи.
 
 // Конец фразы. Запятая фразу не заканчивает: «Но с другой стороны, / мы это не тестировали».
 const ENDS_PHRASE = /[.!?…][»"'”’)\]]*$/;
@@ -335,9 +338,20 @@ function continuesPhrase(before, after) {
   return !!before && !!after && !ENDS_PHRASE.test(before) && /^\p{Ll}/u.test(after);
 }
 
+// Отклик слушателя: с таких слов начинают, когда дослушали чужую речь («Угу.», «Понятно.»,
+// «Да, конечно.»). На стыке двух спикеров такую реплику говорит тот, кто заговорит следом: на
+// замере 23.12.2026 — 9 таких серий из 11. Остальные серии на стыке чаще принадлежат предыдущему
+// (13 из 20). Случаев немного, но правило одинаково сработало на записях, по которым его
+// подбирали, и на остальных (3 из 4 и 6 из 7).
+const LISTENER_WORDS = new Set(('угу ага мгм мхм понял поняла понятно окей ок ok okay хорошо ясно точно конечно спасибо '
+  + 'класс круто супер отлично да нет ого вау серьезно правда согласен согласна интересно').split(' '));
+// Первое слово реплики: знаки — в пробел, так что «Да-да.» начинается с «да».
+const firstWord = text => text.toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}]+/gu, ' ').trim().split(' ')[0] || '';
+
 // Кому из оставленных спикеров отдать серию лишних реплик. prev и next — реплики оставленных
-// спикеров вокруг серии (с края записи одной из них нет).
-function foldTarget(prev, run, next, kept) {
+// спикеров вокруг серии (с края записи одной из них нет); interlocutor() — собеседник того, кто
+// говорит вокруг серии.
+function foldTarget(prev, run, next, interlocutor) {
   if (!prev) return next.speaker;
   if (!next) return prev.speaker;
   const first = textOf(run[0]);
@@ -345,10 +359,11 @@ function foldTarget(prev, run, next, kept) {
   if (continuesPhrase(textOf(prev), first)) return prev.speaker;   // конец чужой фразы
   if (continuesPhrase(last, textOf(next))) return next.speaker;    // начало чужой фразы
   if (TRAILS_OFF.test(last)) return next.speaker;                  // запнулся и начал заново
-  // Законченная реплика посреди речи одного человека — вопрос или «угу» его собеседника. Когда
-  // оставлено не двое, собеседника не угадать.
-  if (prev.speaker === next.speaker && kept.length === 2) return kept.find(id => id !== prev.speaker);
-  return prev.speaker;
+  // Законченная реплика посреди речи одного человека — вопрос или «угу» его собеседника (на
+  // замере — 56 серий из 85; тому, кто говорит вокруг, принадлежали 27).
+  if (prev.speaker === next.speaker) return interlocutor();
+  // На стыке двух спикеров: отклик слушателя — следующему, всё остальное — предыдущему.
+  return LISTENER_WORDS.has(firstWord(first)) ? next.speaker : prev.speaker;
 }
 
 /**
@@ -385,12 +400,23 @@ export function limitSpeakers(utterances = [], max = 0) {
   const folded = ranked.slice(limit).map(id => ({ id, words: volume.get(id), share: total ? volume.get(id) / total : 0 }));
   const isKept = u => kept.includes(u.speaker);
 
+  // Собеседник спикера в этом месте записи: кто из остальных оставленных говорил последним перед
+  // серией (никто — кто первым заговорит после). Когда оставлено двое, это всегда второй из них.
+  const interlocutorAt = (i, speaker) => {
+    const other = u => isKept(u) && u.speaker !== speaker;
+    for (let k = i - 1; k >= 0; k--) if (other(utterances[k])) return utterances[k].speaker;
+    // Метка может быть и undefined (реплика без спикера) — поэтому смотрим, нашлась ли реплика.
+    const later = utterances.slice(i).find(other);
+    return later ? later.speaker : speaker;
+  };
+
   const target = utterances.map(u => u.speaker);
   for (let i = 0; i < utterances.length; i++) {
     if (isKept(utterances[i])) continue;
     let j = i;
     while (j + 1 < utterances.length && !isKept(utterances[j + 1])) j++;
-    const to = foldTarget(utterances[i - 1], utterances.slice(i, j + 1), utterances[j + 1], kept);
+    const to = foldTarget(utterances[i - 1], utterances.slice(i, j + 1), utterances[j + 1],
+      () => interlocutorAt(i, utterances[i - 1].speaker));
     for (let k = i; k <= j; k++) target[k] = to;
     i = j;
   }
@@ -500,6 +526,108 @@ function reportSpeakerLimit({ found, folded }, max, { warn, quiet }) {
   }
 }
 
+// ─── Провалы в ответе Deepgram со словарём ──────────────────────────────────
+// Со словарём терминов Deepgram может молча вернуть часть записи пустой. Замер 23.12.2026: 9 минут
+// обычной речи из 45 (словарь из 50 терминов, автоопределение языка — три запроса из трёх), а со
+// списком из 18 терминов те же минуты пришли прореженными: паузы без слов 99, 58, 58 и 31 с. В
+// самом ответе об этом ничего не говорит. С явным языком провалов не было (5 записей целиком), но
+// пять записей — не доказательство, поэтому ответ со словарём проверяем на паузы. Обычная речь
+// выглядит иначе: в 20 записях без словаря (617 минут) самая длинная пауза — 45 с, а пауз от 20 с
+// набиралось не больше 50 с на запись.
+const GAP_MIN_S = 20;         // паузу короче не считаем
+const GAP_SINGLE_S = 60;      // одна такая пауза — уже повод проверить
+const GAP_TOTAL_S = 120;      // или столько в сумме: прореженный ответ
+const GAP_REFILL_WORDS = 20;  // столько слов на месте пауз в ответе без словаря — там говорили
+
+/**
+ * Паузы без слов от 20 секунд: между словами, до первого слова и после последнего (для пустого
+ * ответа — вся запись).
+ * @param {Array<{start:number, end?:number}>} words  слова ответа Deepgram по порядку
+ * @param {number} duration  длительность записи, с
+ * @returns {Array<{start:number, end:number}>}
+ */
+export function findWordGaps(words = [], duration = 0) {
+  const gaps = [];
+  const add = (start, end) => { if (end - start >= GAP_MIN_S) gaps.push({ start, end }); };
+  let cursor = 0;
+  for (const w of words || []) {
+    if (!Number.isFinite(w?.start)) continue;
+    add(cursor, w.start);
+    cursor = Math.max(cursor, Number.isFinite(w.end) ? w.end : w.start);
+  }
+  add(cursor, Number(duration) || 0);
+  return gaps;
+}
+
+const gapsTotal = gaps => gaps.reduce((sum, g) => sum + g.end - g.start, 0);
+
+/** Паузы, из-за которых ответ стоит перепроверить: одна от минуты или от двух минут в сумме. */
+export function suspiciousGaps(words, duration) {
+  const gaps = findWordGaps(words, duration);
+  return gaps.some(g => g.end - g.start >= GAP_SINGLE_S) || gapsTotal(gaps) >= GAP_TOTAL_S ? gaps : [];
+}
+
+const deepgramWords = data => data?.results?.channels?.[0]?.alternatives?.[0]?.words || [];
+
+// «с 09:59 по 20:00 (10 мин)»; больше двух пауз — первые две и сколько ещё.
+function describeGaps(gaps) {
+  const shown = gaps.slice(0, 2).map(g => `с ${formatTs(g.start)} по ${formatTs(g.end)}`).join(', ');
+  const rest = gaps.length - 2;
+  const minutes = gapsTotal(gaps) / 60;
+  const total = minutes >= 10 ? Math.round(minutes) : String(Math.round(minutes * 10) / 10).replace('.', ',');
+  return `${shown}${rest > 0 ? ` и ещё в ${rest} ${plural(rest, 'месте', 'местах', 'местах')}` : ''} (${total} мин)`;
+}
+
+// Ответ со словарём проверяем на провалы: запись с долгими паузами распознаём ещё раз без словаря
+// (transcribePlain). Есть на месте пауз речь — в файл идёт второй ответ; нет — пауза настоящая,
+// остаётся первый, с исправленными терминами. Второй запрос платный, но нужен редко: на замере
+// таких пауз в обычных записях не было. Никакая ошибка здесь — ни сети, ни самой проверки — не
+// должна стоить транскрипта: первый ответ уже получен и оплачен.
+async function recheckGaps(raw, transcribePlain, { spinner, warn, quiet }) {
+  try {
+    const gaps = suspiciousGaps(deepgramWords(raw), raw?.metadata?.duration);
+    if (!gaps.length) return raw;
+    const where = describeGaps(gaps);
+    spinner.text = chalk.cyan(`В ответе нет слов ${where} — проверяю без словаря...`);
+    const resume = () => { spinner.text = chalk.cyan('Собираю расшифровку...'); spinner.start(); };
+    const rerun = 'Если там говорили, распознайте запись ещё раз без словаря: "deepgramKeyterms": [] в config.json.';
+    let plain;
+    try {
+      plain = await transcribePlain();
+    } catch (e) {
+      spinner.stop();
+      warn(`В расшифровке нет слов ${where}, а проверить без словаря не удалось (${e.message}). ${rerun}`);
+      resume();
+      return raw;
+    }
+    const refilled = deepgramWords(plain).filter(w => gaps.some(g => w.start >= g.start && w.start < g.end)).length;
+    spinner.stop();
+    if (refilled < GAP_REFILL_WORDS) {
+      // Пауза настоящая: и без словаря слов там нет (или считаные — шум, а не речь).
+      if (!quiet) console.log(chalk.dim(`  Пауза без слов ${where} перепроверена: без словаря там тоже тихо${refilled ? ` (слов: ${refilled})` : ''}.`));
+      resume();
+      return raw;
+    }
+    // Там говорили. Но второй ответ берём, только если он не короче первого в целом: иначе он сам
+    // неполный, и лучше оставить первый.
+    if (deepgramWords(plain).length < deepgramWords(raw).length) {
+      warn(`В расшифровке нет слов ${where}, а без словаря ответ ещё короче — оставляю первый. ${rerun}`);
+      resume();
+      return raw;
+    }
+    warn(`Словарь терминов для этой записи отключён: с ним Deepgram вернул пустыми отрезки ${where}. Расшифровка сделана без словаря.`);
+    const left = suspiciousGaps(deepgramWords(plain), plain?.metadata?.duration);
+    if (left.length) warn(`В расшифровке без словаря тоже есть отрезки без слов: ${describeGaps(left)}. Возможно, там молчали.`);
+    resume();
+    return plain;
+  } catch (e) {
+    spinner.stop();
+    warn(`Проверка расшифровки на пропуски не сработала (${e.message}) — сохраняю как есть.`);
+    spinner.start();
+    return raw;
+  }
+}
+
 // quiet: тихий режим (`transcribe -q`, тесты) — заменяем ora-спиннер заглушкой
 // (в stdout вызывающий печатает только путь) и глушим финальный блок «Готово».
 function noopSpinner() {
@@ -518,8 +646,8 @@ function noopSpinner() {
 // AssemblyAI: speechModels/keyterms/replacements/extraReplacements — переопределения из конфига;
 // undefined — встроенный словарь (vocabulary.js; уходит для русского и при 'auto' — см.
 // transcribeToUtterances).
-// Deepgram: keyterms — тот же смысл (свой список или встроенный DEEPGRAM_KEYTERMS, см.
-// deepgramKeyterms). numSpeakers — число спикеров: AssemblyAI получает его подсказкой до
+// Deepgram: keyterms — свой список или встроенный DEEPGRAM_KEYTERMS (только для заданного
+// русского; при 'auto' словарь не уходит вовсе — см. deepgramKeyterms). numSpeakers — число спикеров: AssemblyAI получает его подсказкой до
 // распознавания, у Deepgram лишние спикеры убираются из ответа (limitSpeakers).
 // quiet — без спиннера и итогового блока (тихий режим CLI `-q`, тесты). Спиннер и консоль тогда
 // молчат, поэтому ошибка, из-за которой транскрипта нет, приходит через onError(e), а
@@ -527,7 +655,10 @@ function noopSpinner() {
 export async function runTranscription(source, { speakers, lang = 'ru', merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, onError, onWarning, name = '', quiet = false }) {
   const auto = lang === 'auto';
   const tmp = makeTmp();
-  const warn = (message) => { if (quiet) onWarning?.(message); else console.log(chalk.yellow(`  ${message}`)); };
+  // Предупреждение не должно стоить транскрипта: сбой в обработчике вызывающего гасим.
+  const warn = (message) => {
+    try { if (quiet) onWarning?.(message); else console.log(chalk.yellow(`  ${message}`)); } catch { /* см. выше */ }
+  };
   // Сигналы SIGINT/SIGTERM обрабатываются глобально в makeTmp — он почистит tmp
   // через activeTmpDirs, так что локальный handler больше не нужен.
 
@@ -614,10 +745,19 @@ export async function runTranscription(source, { speakers, lang = 'ru', merge = 
         spinner.start();
       }
       const mb = (statSync(audioPath).size / 1048576).toFixed(1);
-      // Словарь терминов: свой список из конфига или встроенный (для русского и автоопределения).
+      // Словарь терминов: свой список из конфига или встроенный (для заданного русского языка).
       const terms = /^nova-3/.test(model) ? deepgramKeyterms(keyterms, lang) : [];
+      // Свой словарь при «авто» не уходит (см. deepgramKeyterms) — человек его настроил и должен
+      // об этом узнать. Про встроенный молчим: его никто не включал.
+      // Только для nova-3: другим моделям словарь не уходит при любом языке.
+      if (auto && /^nova-3/.test(model) && Array.isArray(keyterms) && deepgramKeyterms(keyterms, 'ru').length) {
+        spinner.stop();
+        warn('Словарь терминов не отправлен: при автоопределении языка Deepgram с ним теряет куски записи. Задайте язык записи явно (Настройки → Опции транскрипции или -l ru).');
+        spinner.start();
+      }
       spinner.text = chalk.cyan(`Транскрибирую (${mb} MB${terms.length ? `, словарь: ${terms.length}` : ''})...`);
       const request = { model, lang, autoLang: auto, speakers, numerals: true, apiKey };
+      let withTerms = terms.length > 0;
       try {
         raw = await callDeepgram(audioPath, { ...request, keyterms: terms });
       } catch (e) {
@@ -633,8 +773,10 @@ export async function runTranscription(source, { speakers, lang = 'ru', merge = 
           : `${e.message} — распознаю без словаря.`);
         spinner.text = chalk.cyan(`Транскрибирую (${mb} MB)...`);
         spinner.start();
+        withTerms = false;
         raw = await callDeepgram(audioPath, request);
       }
+      if (withTerms) raw = await recheckGaps(raw, () => callDeepgram(audioPath, request), { spinner, warn, quiet });
       let limited = null;
       if (speakers && raw.results?.utterances) {
         raw.results.utterances = splitBySpeaker(raw.results.utterances);

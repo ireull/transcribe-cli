@@ -60,6 +60,13 @@ const TERMINAL = /[.,!?…:;][»"'”’)\]]*$/;
 
 const wordCount = (text) => text.split(/\s+/).filter(Boolean).length;
 
+// Перенос обрывков нужен там, где диаризация рвёт фразы, — у universal-2 (замер 06.12.2026). У
+// stt-3-7 границы реплик точные, и перенос портит верную разметку: замер 23.12.2026 судьёй по
+// голосу (20 записей) — из 33 перенесённых обрывков в 25 слова говорил тот, у кого их забрали
+// (чужое «угу» или «да» посреди фразы), и только в 7 — новый спикер. Поэтому реплики stt-3-7
+// остаются как есть, даже когда mergeFragments включён.
+const keepsOwnBoundaries = (model) => /^assemblyai-stt-3/.test(model || '');
+
 export function attachFragments(utterances = []) {
   const out = [...utterances];
   for (let i = out.length - 2; i >= 0; i--) {
@@ -296,7 +303,7 @@ export async function transcribeAssembly(audioPath, {
   }
 
   // 6. Обрывки — к фразе следующего спикера, затем замены по словарю (обе опции по умолчанию выкл).
-  if (mergeFragments) utterances = attachFragments(utterances);
+  if (mergeFragments && !keepsOwnBoundaries(t.speech_model_used)) utterances = attachFragments(utterances);
   let replaced = 0;
   if (rules.length) {
     utterances = utterances.map(u => {

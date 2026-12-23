@@ -73,7 +73,8 @@ function getDriveClient() {
 export const MEET_ROOT_NAMES = ['Google Meet', 'Meet Recordings', 'Legacy Meet Recordings'];
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
-const FILE_FIELDS = 'id, name, size, createdTime, mimeType, parents, owners(emailAddress), shortcutDetails(targetId, targetMimeType)';
+// videoMediaMetadata — длительность видео: в списке записей видно, какая из них на час, а какая на пять минут.
+const FILE_FIELDS = 'id, name, size, createdTime, mimeType, parents, owners(emailAddress), shortcutDetails(targetId, targetMimeType), videoMediaMetadata(durationMillis)';
 const isMedia = (mime) => /^(video|audio)\//.test(mime || '');
 
 /**
@@ -164,7 +165,7 @@ async function resolveShortcutTargets(drive, shortcuts, batch = 20) {
   const out = [];
   for (let i = 0; i < shortcuts.length; i += batch) {
     const results = await Promise.allSettled(shortcuts.slice(i, i + batch).map(async s => {
-      const r = await drive.files.get({ fileId: s.id, fields: 'id, name, size, createdTime, mimeType, owners(emailAddress)', supportsAllDrives: true });
+      const r = await drive.files.get({ fileId: s.id, fields: 'id, name, size, createdTime, mimeType, owners(emailAddress), videoMediaMetadata(durationMillis)', supportsAllDrives: true });
       return { ...s, ...r.data };
     }));
     for (const r of results) if (r.status === 'fulfilled') out.push(r.value);
@@ -389,6 +390,25 @@ export function formatSize(bytes) {
   if (!bytes) return '?';
   const mb = parseInt(bytes) / (1024 * 1024);
   return mb > 1 ? `${mb.toFixed(1)} MB` : `${(parseInt(bytes) / 1024).toFixed(1)} KB`;
+}
+
+/**
+ * Длительность записи: «1 ч 09 мин», «45 мин», до ближайшей минуты. Drive отдаёт её строкой в
+ * videoMediaMetadata.durationMillis — только у видео и не сразу после загрузки; неизвестная —
+ * пустая строка.
+ */
+export function formatDuration(ms) {
+  const total = Number(ms);
+  if (!Number.isFinite(total) || total <= 0) return '';
+  const minutes = Math.round(total / 60000);
+  if (minutes < 1) return '<1 мин';
+  return minutes < 60 ? `${minutes} мин` : `${Math.floor(minutes / 60)} ч ${String(minutes % 60).padStart(2, '0')} мин`;
+}
+
+/** Сведения о записи для списка: «1 ч 09 мин · 512.1 MB, 22.12.2026, 16:43». */
+export function recordingMeta(file) {
+  const duration = formatDuration(file?.videoMediaMetadata?.durationMillis);
+  return `${duration ? `${duration} · ` : ''}${formatSize(file?.size)}, ${formatDate(file?.createdTime)}`;
 }
 
 /**

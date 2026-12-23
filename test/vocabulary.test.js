@@ -95,10 +95,9 @@ test('applyReplacements: совпадение нулевой длины не з�
 
 // ─── Словарь Deepgram ───────────────────────────────────────────────────────
 
-test('deepgramKeyterms: встроенный словарь — для русского и автоопределения, с другим языком его нет', () => {
+test('deepgramKeyterms: встроенный словарь — только для явно заданного русского', () => {
   assert.deepEqual(deepgramKeyterms(undefined, 'ru'), DEEPGRAM_KEYTERMS);
   assert.deepEqual(deepgramKeyterms(null, 'ru-RU'), DEEPGRAM_KEYTERMS);
-  assert.deepEqual(deepgramKeyterms(undefined, 'auto'), DEEPGRAM_KEYTERMS);
   assert.deepEqual(deepgramKeyterms('мусор', 'RU'), DEEPGRAM_KEYTERMS);
   assert.deepEqual(deepgramKeyterms(undefined, 'en'), []);
   assert.deepEqual(deepgramKeyterms(undefined, 'multi'), []);
@@ -106,7 +105,18 @@ test('deepgramKeyterms: встроенный словарь — для русс�
   assert.deepEqual(deepgramKeyterms(undefined, undefined), []);
 });
 
-test('deepgramKeyterms: свой список — ровно он при любом языке: без пустых, повторов и не-строк', () => {
+// Замер 23.12.2026: при автоопределении языка Deepgram со словарём молча потерял 9 минут обычной
+// русской речи из 45 (три запроса из трёх, на opus и на исходной дорожке; со списком из 18 терминов —
+// те же минуты прорежены). С явным language=ru тот же словарь на той же записи потерь не дал.
+// Поэтому при «авто» словарь не уходит вовсе — ни встроенный, ни свой.
+test('deepgramKeyterms: при автоопределении языка словаря нет — ни встроенного, ни своего', () => {
+  assert.deepEqual(deepgramKeyterms(undefined, 'auto'), []);
+  assert.deepEqual(deepgramKeyterms(null, 'AUTO'), []);
+  assert.deepEqual(deepgramKeyterms(['Свой термин'], 'auto'), []);
+  assert.deepEqual(deepgramKeyterms(['Свой термин'], 'Auto'), []);
+});
+
+test('deepgramKeyterms: свой список — ровно он при любом заданном языке: без пустых, повторов и не-строк', () => {
   assert.deepEqual(deepgramKeyterms([' Свой термин ', 'Свой термин', '', '  ', 7, null, 'Q&A'], 'en'), ['Свой термин', 'Q&A']);
   assert.deepEqual(deepgramKeyterms(['Свой'], 'ru'), ['Свой']);
   assert.deepEqual(deepgramKeyterms([], 'ru'), []);
@@ -116,7 +126,7 @@ test('deepgramKeyterms: свой список — ровно он при люб�
 // записи дороги латинские буквы, в английской и прочих — кириллические. Оценки — калибровка
 // 23.12.2026 (сколько букв Deepgram принимал сверх списка, nova-3): токенов на букву латиницы и
 // кириллицы. Точного счётчика нет, поэтому держим запас 20 %: тест ловит разросшийся список, а не
-// заменяет проверку живым запросом (см. комментарий к DEEPGRAM_KEYTERMS).
+// заменяет проверку живым запросом: не поместившийся список Deepgram отклоняет сразу, до распознавания.
 const TOKENS_PER_LETTER = {
   ru: { latin: 0.67, cyrillic: 0.57 },
   en: { latin: 0.40, cyrillic: 2.3 },
@@ -134,15 +144,29 @@ test('словарь Deepgram: помещается в лимит 500 токен
   }
 });
 
-test('словарь Deepgram: названия без повторов, в рекомендованном объёме, без кириллических двойников', () => {
+// Замер 23.12.2026 (клипы с упоминаниями терминов из 11 записей, language=ru): чем длиннее список,
+// тем слабее подсказка. «Claude» — самый частый термин записей — верно в 5 упоминаниях из 27 без
+// словаря, в 15–16 со списком из 2–4 терминов, в 11–13 со списком из 6–14 и в 10 со списком из
+// 18–50. Поэтому список короткий, и место в нём — только у частого термина, который Deepgram без
+// подсказки теряет или искажает и который подсказка на замере исправила.
+test('словарь Deepgram: короткий список без повторов и без кириллических двойников', () => {
   assert.equal(new Set(DEEPGRAM_KEYTERMS).size, DEEPGRAM_KEYTERMS.length);
   assert.deepEqual(deepgramKeyterms(DEEPGRAM_KEYTERMS, 'ru'), DEEPGRAM_KEYTERMS); // уже чистый
-  assert.ok(DEEPGRAM_KEYTERMS.length >= 20 && DEEPGRAM_KEYTERMS.length <= 50, 'Deepgram советует 20–50 терминов: добавляя новый, уберите менее нужный');
-  for (const term of ['Claude Code', 'Claude', 'LinkedIn', 'Offer Studio', 'Grow Global', 'стратсессия']) {
+  assert.ok(DEEPGRAM_KEYTERMS.length >= 8 && DEEPGRAM_KEYTERMS.length <= 14,
+    'длинный список ослабляет каждый термин (замер 23.12.2026): добавляя новый, уберите менее нужный');
+  for (const term of ['Claude Code', 'Claude', 'LinkedIn', 'Offer Studio', 'Grow Global', 'стратсессия', 'буллеты', 'аутрич']) {
     assert.ok(DEEPGRAM_KEYTERMS.includes(term), term);
   }
   // «Клод» и «Кодекс» у AssemblyAI — подсказки, которые потом правят замены; у Deepgram замен нет,
   // и такая подсказка закрепила бы кириллическое написание.
   assert.ok(!DEEPGRAM_KEYTERMS.includes('Клод'));
   assert.ok(!DEEPGRAM_KEYTERMS.includes('Кодекс'));
+});
+
+// В 2.1.0 список был копией части словаря оркестратора — 50 терминов. По архиву расшифровок
+// (3,7 млн слов) именно эти названия звучат от нуля до четырёх раз; место в коротком списке они не окупают.
+test('словарь Deepgram: редких названий из списка 2.1.0 в нём нет', () => {
+  for (const term of ['Cline', 'Roo Code', 'Kilo Code', 'T3 Code', 'Caveman', 'Context7', 'Superpowers', 'Backlog.md', 'Mentor Review', 'Roadmap & Tasks', 'High-Skilled Migrant']) {
+    assert.ok(!DEEPGRAM_KEYTERMS.includes(term), term);
+  }
 });

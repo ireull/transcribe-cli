@@ -221,7 +221,8 @@ test('languageLabel: auto — «авто», код языка — как ест�
 test('dictionaryNote: словарь Deepgram виден в сводке ровно тогда, когда он уйдёт в запрос', () => {
   const note = (opts) => dictionaryNote({ provider: 'deepgram', lang: 'ru', ...opts });
   assert.equal(note({}), ` · словарь: ${DEEPGRAM_KEYTERMS.length}`);
-  assert.equal(note({ lang: 'auto' }), ` · словарь: ${DEEPGRAM_KEYTERMS.length}`);
+  assert.equal(note({ lang: 'auto' }), '');                              // при «авто» словарь не уходит
+  assert.equal(note({ lang: 'auto', keyterms: ['Свой'] }), '');
   assert.equal(note({ lang: 'en' }), '');
   assert.equal(note({ lang: 'en', keyterms: ['Свой', 'Ещё', 'Свой'] }), ' · словарь: 2');
   assert.equal(note({ keyterms: [] }), '');
@@ -231,11 +232,14 @@ test('dictionaryNote: словарь Deepgram виден в сводке ров�
 
 test('dictionaryLabel: встроенный, свой, выключенный и «не для этого языка»', () => {
   assert.equal(dictionaryLabel({}), `встроенный, терминов: ${DEEPGRAM_KEYTERMS.length}`);
-  assert.equal(dictionaryLabel({ lang: 'Auto' }), `встроенный, терминов: ${DEEPGRAM_KEYTERMS.length}`);
-  assert.equal(dictionaryLabel({ lang: 'en' }), 'нет — встроенный только для русского и авто');
+  assert.equal(dictionaryLabel({ lang: 'Auto' }), 'нет — при языке «авто» словарь не отправляется, задайте язык записи');
+  assert.equal(dictionaryLabel({ lang: 'auto', deepgramKeyterms: ['Свой'] }), 'нет — при языке «авто» словарь не отправляется, задайте язык записи');
+  assert.equal(dictionaryLabel({ lang: 'en' }), 'нет — встроенный только для русского');
   assert.equal(dictionaryLabel({ lang: 'en', deepgramKeyterms: ['Свой'] }), 'свой, терминов: 1');
   assert.equal(dictionaryLabel({ lang: 'ru', deepgramKeyterms: [] }), 'выключен — свой список пуст');
   assert.equal(dictionaryLabel({ lang: 'ru', deepgramKeyterms: [7, ''] }), 'выключен — свой список пуст');
+  // Выключенный словарь выключен при любом языке: совет «задайте язык» его не вернёт.
+  assert.equal(dictionaryLabel({ lang: 'auto', deepgramKeyterms: [] }), 'выключен — свой список пуст');
 });
 
 // Вопрос о числе спикеров перед запуском: AssemblyAI размечает спикеров всегда, а Deepgram число

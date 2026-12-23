@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Readable } from 'stream';
-import { cleanMeetName, formatSize, downloadFile, mergeRecordings, collectRecordings, recordingName, describeRoots, describeCounts, accountLabel } from '../gdrive.js';
+import { cleanMeetName, formatSize, formatDuration, recordingMeta, downloadFile, mergeRecordings, collectRecordings, recordingName, describeRoots, describeCounts, accountLabel } from '../gdrive.js';
 
 test('cleanMeetName: осмысленное имя — чистится, дата нормализуется', () => {
   const r = cleanMeetName('Planning & Status check - 2026/06/01 15:30 CEST – Recording 2');
@@ -45,6 +45,27 @@ test('formatSize', () => {
   assert.equal(formatSize(500 * 1024), '500.0 KB');
   assert.equal(formatSize(0), '?');
   assert.equal(formatSize(undefined), '?');
+});
+
+// Длительность видео Drive отдаёт в videoMediaMetadata.durationMillis — строкой. У аудио и у
+// только что загруженного файла её нет.
+test('formatDuration: часы и минуты; неизвестная длительность — пустая строка', () => {
+  assert.equal(formatDuration('4140000'), '1 ч 09 мин');
+  assert.equal(formatDuration(4140000), '1 ч 09 мин');
+  assert.equal(formatDuration(45 * 60000), '45 мин');
+  assert.equal(formatDuration(60 * 60000), '1 ч 00 мин');
+  assert.equal(formatDuration(69.5 * 60000), '1 ч 10 мин');  // до ближайшей минуты
+  assert.equal(formatDuration(59.7 * 60000), '1 ч 00 мин');
+  assert.equal(formatDuration(20000), '<1 мин');
+  for (const unknown of [undefined, null, '', 0, '0', 'abc', NaN, -5]) assert.equal(formatDuration(unknown), '', String(unknown));
+});
+
+test('recordingMeta: длительность перед размером и датой; неизвестная — строка как раньше', () => {
+  const file = { size: String(512 * 1024 * 1024), createdTime: '2026-12-22T15:43:00Z' };
+  const plain = recordingMeta(file);
+  assert.match(plain, /^512\.0 MB, \d{2}\.\d{2}\.2026/);
+  assert.equal(recordingMeta({ ...file, videoMediaMetadata: { durationMillis: '4140000' } }), `1 ч 09 мин · ${plain}`);
+  assert.equal(recordingMeta({ ...file, videoMediaMetadata: {} }), plain);
 });
 
 test('downloadFile: успех пишет финальный файл и убирает .part', async () => {
@@ -215,6 +236,27 @@ test('collectRecordings: ярлык → целевой файл с его мет
   const real = files.find(f => f.id === 'T1');
   assert.equal(real.shortcutId, undefined, 'при дубле остаётся настоящий файл, не ярлык');
   assert.deepEqual(gets.sort(), ['T2', 'T3'], 'files.get только для ярлыков без настоящего дубля');
+});
+
+test('collectRecordings: длительность запрашивается и для записей, и для целей ярлыков', async () => {
+  const fields = { list: [], get: [] };
+  const drive = mockDrive({
+    roots: [{ id: 'mr', name: 'Meet Recordings' }],
+    media: [
+      rec('own', 'mr', '2026-12-22T15:43:00Z', { videoMediaMetadata: { durationMillis: '4140000' } }),
+      { id: 'sc', name: 'Ярлык', createdTime: '2026-12-21T10:00:00Z', mimeType: SHORTCUT, parents: ['mr'],
+        shortcutDetails: { targetId: 'T', targetMimeType: 'video/mp4' } },
+    ],
+    targets: { T: { id: 'T', name: 'Запись участника', size: '777', createdTime: '2026-12-20T10:00:00Z', mimeType: 'video/mp4', videoMediaMetadata: { durationMillis: '600000' } } },
+  });
+  const { list, get } = drive.files;
+  drive.files.list = async (params) => { fields.list.push(params.fields); return list(params); };
+  drive.files.get = async (params) => { fields.get.push(params.fields); return get(params); };
+
+  const { files } = await collectRecordings(drive, 500);
+  assert.deepEqual(files.map(f => [f.id, f.videoMediaMetadata?.durationMillis]), [['own', '4140000'], ['T', '600000']]);
+  assert.ok(fields.list.some(f => /videoMediaMetadata\(durationMillis\)/.test(f)), 'список медиа');
+  assert.ok(fields.get.every(f => /videoMediaMetadata\(durationMillis\)/.test(f)), 'цели ярлыков');
 });
 
 test('collectRecordings: 0 корневых папок — fallback: все медиа SA без фильтра по папке (ярлыки тоже разворачиваются)', async () => {

@@ -10,7 +10,7 @@ import { loadConfig, saveConfig, CONFIG_PATH } from './config.js';
 import { pickFile, pickFiles, pickFolder, pickJsonFile, openFile, revealFile, copyToClipboard } from './dialogs.js';
 import { createShortcut, removeShortcut, shortcutExists } from './shortcut.js';
 import { runTranscription, isUrl, makeTmp, cleanTmp, formatTs, speakerLabel } from './transcribe.js';
-import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, formatSize, formatDate, recordingName, describeRoots, describeCounts } from './gdrive.js';
+import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, formatDate, recordingMeta, recordingName, describeRoots, describeCounts } from './gdrive.js';
 import { compileReplacements, deepgramKeyterms } from './vocabulary.js';
 import { runUpgrade, checkForUpdate, getInstalledVersion, compareVersions } from './upgrade.js';
 import { parseArgs, helpText } from './args.js';
@@ -378,9 +378,13 @@ export function deepgramOptionsFromConfig(cfg) {
 // Словарь Deepgram для экрана «Окружение»: что уйдёт в запрос при текущих настройках.
 export function dictionaryLabel(cfg) {
   const { keyterms } = deepgramOptionsFromConfig(cfg);
-  const size = deepgramKeyterms(keyterms, optionsFromConfig(cfg).lang).length;
-  if (keyterms) return size ? `свой, терминов: ${size}` : 'выключен — свой список пуст';
-  return size ? `встроенный, терминов: ${size}` : 'нет — встроенный только для русского и авто';
+  const lang = optionsFromConfig(cfg).lang;
+  // Пустой свой список выключает словарь при любом языке — сначала о нём.
+  if (keyterms && !deepgramKeyterms(keyterms, 'ru').length) return 'выключен — свой список пуст';
+  if (lang === 'auto') return 'нет — при языке «авто» словарь не отправляется, задайте язык записи';
+  const size = deepgramKeyterms(keyterms, lang).length;
+  if (keyterms) return `свой, терминов: ${size}`;
+  return size ? `встроенный, терминов: ${size}` : 'нет — встроенный только для русского';
 }
 
 // Язык в сводках: 'auto' человеку показываем как «авто».
@@ -444,7 +448,7 @@ function optionsSummary(opts) {
 
 // Словарь Deepgram — платная добавка к минуте, поэтому в сводке видно, что он уйдёт и какого
 // размера. Сколько терминов уйдёт на самом деле, решает deepgramKeyterms (свой список или
-// встроенный для русского и авто); другие модели, кроме nova-3, словарь не принимают.
+// встроенный для русского; при «авто» — никакого); другие модели, кроме nova-3, его не принимают.
 export function dictionaryNote(opts) {
   if (opts.provider === 'assembly' || !/^nova-3/.test(opts.model || 'nova-3')) return '';
   const size = deepgramKeyterms(opts.keyterms, opts.lang).length;
@@ -693,7 +697,7 @@ async function runMeetMode(apiKey, opts, cfg) {
     if (!f.account) return `${chalk.dim('[?]'.padEnd(tagWidth))} `;
     return `${paint.get(f.account)(`[${f.account}]`.padEnd(tagWidth))} `;
   };
-  const labelOf = f => `${tagOf(f)}${f.name}  ${chalk.dim(`(${formatSize(f.size)}, ${formatDate(f.createdTime)})`)}`;
+  const labelOf = f => `${tagOf(f)}${f.name}  ${chalk.dim(`(${recordingMeta(f)})`)}`;
   const hayOf = f => `${f.account || ''} ${f.name} ${formatDate(f.createdTime)}`.toLowerCase();
 
   const selectedId = await search({

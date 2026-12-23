@@ -488,6 +488,21 @@ test('transcribeAssembly: mergeFragments и replacements применяются 
   assert.equal(r.language, '');
 });
 
+// Замер 23.12.2026 судьёй по голосу (20 записей, stt-3-7): из 33 обрывков, которые правило перенесло
+// следующему спикеру, в 25 слова на самом деле говорил тот, у кого их забрали, в 7 — новый спикер.
+// У stt-3-7 границы реплик точные, перенос их только портит. У запасной universal-2 правило помогало
+// (замер 06.12.2026), поэтому для неё оно остаётся.
+test('transcribeAssembly: mergeFragments не трогает реплики stt-3-7, а у запасной модели обрывки переносит', async () => {
+  fakeApi([() => res(200, { ...FRAGMENTED, speech_model_used: 'assemblyai-stt-3-7' })]);
+  const main = await transcribeAssembly(audio, { ...OPTS, mergeFragments: true, replacements: ASSEMBLY_REPLACEMENTS });
+  assert.deepEqual(main.utterances.map(u => [u.speaker, u.transcript]), [['A', 'Если'], ['B', 'Хормози прав во всём, как обычно.']]);
+  assert.equal(main.replacements, 1); // замены работают как раньше
+
+  fakeApi([() => res(200, { ...FRAGMENTED, speech_model_used: 'universal-2' })]);
+  const fallback = await transcribeAssembly(audio, { ...OPTS, mergeFragments: true });
+  assert.deepEqual(fallback.utterances.map(u => [u.speaker, u.transcript]), [['B', 'Если хармози прав во всём, как обычно.']]);
+});
+
 test('transcribeAssembly: неверное правило замены падает до загрузки аудио', async () => {
   const calls = fakeApi();
   await assert.rejects(transcribeAssembly(audio, { ...OPTS, replacements: [{ from: '(', to: 'x' }] }), /неверное регулярное выражение/);
@@ -504,14 +519,15 @@ const IN_LINKEDIN = {
 };
 const ENGINE = { uploadUrl: 'https://u', apiKey: 'k', pollIntervalMs: 1 };
 
-test('engine transcribeToUtterances: по умолчанию stt-3-7 + словарь, явный ru, обрывки и замены', async () => {
+test('engine transcribeToUtterances: по умолчанию stt-3-7 + словарь, явный ru, замены; реплики stt-3-7 — как есть', async () => {
   const calls = fakeApi([() => res(200, IN_LINKEDIN)]);
   const r = await transcribeToUtterances(ENGINE);
   assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7', 'universal-2']);
   assert.deepEqual(calls.submitBody.keyterms_prompt, ASSEMBLY_KEYTERMS);
   assert.equal(calls.submitBody.language_code, 'ru');
   assert.ok(!('language_detection' in calls.submitBody));
-  assert.deepEqual(r.utterances.map(u => [u.speaker, u.transcript]), [['B', 'Мы в LinkedIn сидим целыми днями.']]);
+  // Обрывок «Мы в» остаётся у своего спикера: границы реплик stt-3-7 точнее правила переноса.
+  assert.deepEqual(r.utterances.map(u => [u.speaker, u.transcript]), [['A', 'Мы в'], ['B', 'LinkedIn сидим целыми днями.']]);
   assert.equal(r.speechModel, 'assemblyai-stt-3-7');
   assert.equal(r.language, 'ru');
   assert.equal(r.replacements, 1);
@@ -525,8 +541,8 @@ test('engine transcribeToUtterances: null — тоже встроенный сл
   assert.equal(r.replacements, 1);
 });
 
-test('engine transcribeToUtterances: явный другой язык — без встроенного словаря, обрывки остаются', async () => {
-  const calls = fakeApi([() => res(200, { ...IN_LINKEDIN, language_code: 'en' })]);
+test('engine transcribeToUtterances: явный другой язык — без встроенного словаря; у запасной модели обрывки переносятся', async () => {
+  const calls = fakeApi([() => res(200, { ...IN_LINKEDIN, language_code: 'en', speech_model_used: 'universal-2' })]);
   const r = await transcribeToUtterances({ ...ENGINE, lang: 'en' });
   assert.equal(calls.submitBody.language_code, 'en');
   assert.ok(!('speech_models' in calls.submitBody));
@@ -552,7 +568,7 @@ test('engine transcribeToUtterances: заданное явно уходит пр
   assert.deepEqual(calls.submitBody.speech_models, ['assemblyai-stt-3-7']);
   assert.deepEqual(calls.submitBody.keyterms_prompt, ['GitHub']);
   // Свой список заменил встроенный («линкедыне» не тронут), extra добавились.
-  assert.deepEqual(r.utterances.map(u => u.transcript), ['Мы в линкедыне торчим целыми сутками.']);
+  assert.deepEqual(r.utterances.map(u => u.transcript), ['Мы в', 'линкедыне торчим целыми сутками.']);
   assert.equal(r.replacements, 2);
 });
 
