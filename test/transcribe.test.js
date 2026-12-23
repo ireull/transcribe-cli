@@ -6,7 +6,7 @@ import { join } from 'path';
 import {
   formatTs, sanitizeFilename, isUrl, getSpeakerPreviews, splitBySpeaker, speakerLabel,
   formatMarkdown, buildDeepgramParams, opusEncodeArgs,
-  runTranscription, callDeepgram,
+  runTranscription, callDeepgram, detectedLanguage,
 } from '../transcribe.js';
 import { assembleMarkdown } from '../engine.js';
 import { ASSEMBLY_KEYTERMS } from '../vocabulary.js';
@@ -92,16 +92,62 @@ test('formatMarkdown: без спикеров — параграфы', () => {
   assert.match(md, /Раз\. Два\./);
 });
 
-test('getSpeakerPreviews: уникальные спикеры, максимум 4 реплики', () => {
-  const data = { results: { utterances: [
-    { speaker: 0, start: 0, transcript: 'a' }, { speaker: 0, start: 1, transcript: 'b' },
-    { speaker: 0, start: 2, transcript: 'c' }, { speaker: 0, start: 3, transcript: 'd' },
-    { speaker: 0, start: 4, transcript: 'e' }, { speaker: 1, start: 5, transcript: 'x' },
-  ] } };
-  const p = getSpeakerPreviews(data);
-  assert.equal(p.length, 2);
-  const sp0 = p.find(x => x.id === 0);
-  assert.equal(sp0.lines.length, 4); // ограничение в 4
+// ─── Превью спикеров ────────────────────────────────────────────────────────
+// Первые реплики лишнего спикера — обрывки, по ним не понять, кто это. Поэтому у каждого
+// спикера две первые реплики и самая длинная из остальных: по ней человек узнаётся по смыслу.
+
+const previewData = { results: { utterances: [
+  { speaker: 0, start: 0, transcript: 'Привет.' },
+  { speaker: 1, start: 2, transcript: 'Угу.' },
+  { speaker: 0, start: 3, transcript: 'Слышно меня?' },
+  { speaker: 0, start: 5, transcript: 'Тогда начнём.' },
+  { speaker: 0, start: 9, transcript: 'Смотри, в мастер-резюме мы собираем все проекты подряд.' },
+  { speaker: 0, start: 20, transcript: 'А потом под вакансию режем.' },
+  { speaker: 1, start: 30, transcript: 'да да' },
+] } };
+
+test('getSpeakerPreviews: две первые реплики и самая длинная из остальных', () => {
+  const p = getSpeakerPreviews(previewData);
+  assert.deepEqual(p.map(s => s.id), [0, 1]); // в порядке появления
+  assert.deepEqual(p[0].lines, [
+    { text: 'Привет.', start: 0 },
+    { text: 'Слышно меня?', start: 3 },
+    { text: 'Смотри, в мастер-резюме мы собираем все проекты подряд.', start: 9, longest: true },
+  ]);
+  // Реплик всего две — третьей строки нет.
+  assert.deepEqual(p[1].lines, [{ text: 'Угу.', start: 2 }, { text: 'да да', start: 30 }]);
+});
+
+test('getSpeakerPreviews: из одинаково длинных берётся более ранняя, пустые реплики пропускаются', () => {
+  const p = getSpeakerPreviews({ results: { utterances: [
+    { speaker: 'A', start: 0, transcript: 'раз' }, { speaker: 'A', start: 1, transcript: '   ' },
+    { speaker: 'A', start: 2, transcript: 'два' }, { speaker: 'A', start: 3, transcript: 'пять5' },
+    { speaker: 'A', start: 4, transcript: 'шесть' },
+  ] } });
+  assert.deepEqual(p[0].lines.map(l => l.text), ['раз', 'два', 'пять5']);
+  assert.equal(p[0].lines[2].start, 3);
+});
+
+// По объёму речи лишний спикер виден сразу: у него единицы слов на фоне сотен.
+test('getSpeakerPreviews: объём речи спикера — реплики, слова и доля слов записи', () => {
+  const p = getSpeakerPreviews(previewData);
+  assert.equal(p[0].utterances, 5);
+  assert.equal(p[0].words, 18); // 1 + 2 + 2 + 8 + 5
+  assert.equal(p[1].utterances, 2);
+  assert.equal(p[1].words, 3);
+  assert.equal(p[0].share, 18 / 21);
+  assert.equal(p[1].share, 3 / 21);
+});
+
+// Реплика AssemblyAI бывает на несколько минут: без обрезки одна строка занимает весь экран,
+// а в карточке Telegram (оркестратор) вытесняет остальных спикеров.
+test('getSpeakerPreviews: длинная реплика обрезается по границе слова', () => {
+  const long = 'слово '.repeat(100).trim();
+  const [a] = getSpeakerPreviews({ results: { utterances: [{ speaker: 'A', start: 0, transcript: long }] } });
+  assert.equal(a.lines[0].text, `${'слово '.repeat(46).trim()}…`); // 46 слов = 275 символов, 47-е не влезает в 280
+  const [b] = getSpeakerPreviews({ results: { utterances: [{ speaker: 'A', start: 0, transcript: 'один два три' }] } }, { maxChars: 8 });
+  assert.equal(b.lines[0].text, 'один два…');
+  assert.equal(b.words, 3); // объём считается по полному тексту
 });
 
 // ─── Смена спикера внутри реплики ───────────────────────────────────────────
@@ -218,6 +264,16 @@ test('runTranscription: Deepgram — смена спикера внутри ре
   }
 });
 
+// При автоопределении Deepgram выбирает один язык на всю запись. Если он ошибся, текст выходит
+// мусором, и без этой строки непонятно почему: видно, какой язык выбран и насколько уверенно.
+test('detectedLanguage: язык и уверенность из ответа Deepgram; без них — пусто', () => {
+  const data = { results: { channels: [{ detected_language: 'ru', language_confidence: 0.9712 }] } };
+  assert.equal(detectedLanguage(data), 'ru, уверенность 0.97');
+  assert.equal(detectedLanguage({ results: { channels: [{ detected_language: 'en' }] } }), 'en');
+  assert.equal(detectedLanguage({ results: { channels: [{ alternatives: [] }] } }), '');
+  assert.equal(detectedLanguage({}), '');
+});
+
 test('buildDeepgramParams: авто-язык + спикеры + числа', () => {
   const p = buildDeepgramParams({ autoLang: true, speakers: true, numerals: true });
   assert.equal(p.get('detect_language'), 'true');
@@ -306,6 +362,87 @@ test('runTranscription: прочие ошибки возвращают null', as
       quiet: true,
     });
     assert.equal(out, null);
+  } finally {
+    globalThis.fetch = orig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Транскрипт уже получен и оплачен: Ctrl+C на вопросе про имена спикеров (или сбой в самом
+// вопросе) раньше выбрасывал его целиком — приходилось транскрибировать заново.
+test('runTranscription: отмена или сбой переименования спикеров не теряет транскрипт', async () => {
+  const orig = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), 'tx-run-rename-'));
+  const audio = join(dir, 'a.opus');
+  writeFileSync(audio, 'audio');
+  globalThis.fetch = async (_url, opts = {}) => {
+    await drainBody(opts.body);
+    return httpResp(200, { metadata: { duration: 9 }, results: { utterances: [
+      { speaker: 0, start: 0, end: 4, transcript: 'Привет, как дела?' },
+      { speaker: 1, start: 5, end: 9, transcript: 'Нормально.' },
+    ] } });
+  };
+  try {
+    const out = await runTranscription(audio, {
+      speakers: true, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true,
+      onSpeakers: async () => { throw Object.assign(new Error('User force closed the prompt'), { name: 'ExitPromptError' }); },
+    });
+    assert.ok(out, 'файл сохранён');
+    const md = readFileSync(out, 'utf-8');
+    assert.match(md, /\*\*Speaker 1\*\* \[00:00\]\nПривет, как дела\?\n/);
+    assert.match(md, /\*\*Speaker 2\*\* \[00:05\]\nНормально\.\n/);
+  } finally {
+    globalThis.fetch = orig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// В тихом режиме (`-q`) спиннера нет, и текст ошибки иначе не увидел бы никто.
+test('runTranscription: onError получает ошибку, из-за которой транскрипта нет', async () => {
+  const orig = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), 'tx-run-onerror-'));
+  const audio = join(dir, 'a.opus');
+  writeFileSync(audio, 'audio');
+  globalThis.fetch = async (_url, opts = {}) => {
+    await drainBody(opts.body);
+    return httpResp(402, { message: 'no balance' });
+  };
+  const seen = [];
+  try {
+    const out = await runTranscription(audio, {
+      speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true,
+      onError: e => seen.push(e.message),
+    });
+    assert.equal(out, null);
+    assert.equal(seen.length, 1);
+    assert.match(seen[0], /закончился баланс/);
+  } finally {
+    globalThis.fetch = orig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// В тихом режиме спиннера нет: без onWarning файл сохранялся бы без саммари, код выхода 0,
+// и о том, что саммари не получилось, не узнал бы никто.
+test('runTranscription: в тихом режиме пропущенное саммари приходит через onWarning, транскрипт сохранён', async () => {
+  const orig = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), 'tx-run-warn-'));
+  const audio = join(dir, 'a.opus');
+  writeFileSync(audio, 'audio');
+  globalThis.fetch = async (_url, opts = {}) => {
+    await drainBody(opts.body);
+    return httpResp(200, { metadata: { duration: 4 }, results: { channels: [{ alternatives: [{ transcript: 'Привет.' }] }] } });
+  };
+  const warnings = [];
+  try {
+    const out = await runTranscription(audio, {
+      speakers: false, lang: 'ru', apiKey: 'k', outputDir: dir, quiet: true,
+      summarize: async () => { throw new Error('Gemini: неверный ключ (403)'); },
+      onWarning: m => warnings.push(m),
+    });
+    assert.ok(out, 'файл сохранён');
+    assert.match(readFileSync(out, 'utf-8'), /Привет\./);
+    assert.deepEqual(warnings, ['Саммари пропущено: Gemini: неверный ключ (403)']);
   } finally {
     globalThis.fetch = orig;
     rmSync(dir, { recursive: true, force: true });
@@ -429,6 +566,27 @@ test('formatMarkdown: диалог — склейка по спикеру раб
   const md = formatMarkdown(utterData, true, '', {}, true);
   assert.match(md, /\*\*Speaker 1\*\* \[00:00\]\nПривет\. Как дела\?/);
   assert.equal((md.match(/^\*\*Speaker/gm) || []).length, 3);
+});
+
+// ─── Одно имя у двух спикеров ───────────────────────────────────────────────
+// Лишнего спикера, которого придумала диаризация, называют именем настоящего. Его реплики
+// должны влиться в блоки этого человека, а не остаться отдельными блоками с тем же именем.
+
+const phantomUtterances = [
+  { speaker: 0, start: 0, transcript: 'Смотри, в резюме' },
+  { speaker: 2, start: 2, transcript: 'мы собираем проекты.' },
+  { speaker: 1, start: 5, transcript: 'Понял.' },
+  { speaker: 2, start: 7, transcript: 'Вот.' },
+];
+
+test('assembleMarkdown: спикеры с одинаковым именем склеиваются в один блок', () => {
+  const md = assembleMarkdown({ utterances: phantomUtterances, speakerNames: { 0: 'Сергей', 2: 'Сергей', 1: 'Вадим' } });
+  assert.equal(md, '**Сергей** [00:00]\nСмотри, в резюме мы собираем проекты.\n\n**Вадим** [00:05]\nПонял.\n\n**Сергей** [00:07]\nВот.\n');
+});
+
+test('assembleMarkdown: без общего имени разные спикеры не склеиваются', () => {
+  const md = assembleMarkdown({ utterances: phantomUtterances, speakerNames: { 0: 'Сергей', 1: 'Вадим' } });
+  assert.match(md, /\*\*Сергей\*\* \[00:00\]\nСмотри, в резюме\n\n\*\*Speaker 3\*\* \[00:02\]\nмы собираем проекты\.\n/);
 });
 
 // ─── AssemblyAI: модель в шапке, словарь, язык ──────────────────────────

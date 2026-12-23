@@ -112,6 +112,8 @@ export function convertToOpus(input, outDir, { hq = false } = {}) {
  * Метка спикера по умолчанию — speakerLabel: «Speaker A/B/C» или «Speaker 1/2/3».
  * speakerNames (опц.) перебивает метку: {A:'Иван'} → «**Иван**». По умолчанию пусто —
  * ядро НИКОГО не переименовывает; имена приходят позже (CLI/Telegram).
+ * Спикеры с одинаковым именем — один человек: {A:'Иван', C:'Иван'} склеивает их подряд идущие
+ * реплики в общий блок (так лишнего спикера диаризации приписывают настоящему).
  *
  * merge склеивает подряд идущие реплики одного спикера, но НЕ безгранично: блок
  * закрывается, когда его длительность доходит до MERGE_MAX_SPAN_S. Без этой
@@ -146,20 +148,23 @@ export function assembleMarkdown({ utterances = [], duration = 0, title = '', sp
 
   if (summary) lines.push('## Краткое содержание', '', summary.trim(), '');
 
+  const labelOf = spk => speakerNames[spk] || speakerLabel(spk);
+
   let i = 0;
   while (i < utterances.length) {
-    const spk = utterances[i].speaker;
-    const name = speakerNames[spk] || speakerLabel(spk);
+    const name = labelOf(utterances[i].speaker);
     const ts = formatTs(utterances[i].start ?? 0);
     lines.push(showSpeaker ? `**${name}** [${ts}]` : `**[${ts}]**`);
     if (merge) {
       // Склеиваем подряд идущие реплики одного спикера в один блок: чище читать
       // и меньше токенов при последующей обработке LLM. Но не дольше
       // MERGE_MAX_SPAN_S — иначе монолог становится одним блоком на всю запись.
+      // «Один спикер» — по имени, а не по id: лишнего спикера диаризации называют именем
+      // настоящего, и его реплики вливаются в блоки этого человека.
       const parts = [];
       const blockStart = utterances[i].start ?? 0;
       while (i < utterances.length
-             && utterances[i].speaker === spk
+             && labelOf(utterances[i].speaker) === name
              && (utterances[i].start ?? 0) - blockStart <= MERGE_MAX_SPAN_S) {
         parts.push((utterances[i].transcript || '').trim());
         i++;

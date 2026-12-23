@@ -14,6 +14,7 @@ import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, f
 import { summarizeTranscript } from './summarize.js';
 import { compileReplacements } from './vocabulary.js';
 import { runUpgrade, checkForUpdate, getInstalledVersion, compareVersions } from './upgrade.js';
+import { parseArgs, helpText } from './args.js';
 
 // Ctrl+C внутри inquirer-промпта бросает ExitPromptError. Ловим его, чтобы
 // трактовать как «назад», а не «убить приложение».
@@ -28,20 +29,63 @@ function buildSummarizeCb(cfg) {
 
 // ─── Переименование спикеров ────────────────────────────────────────
 
-async function askSpeakerName(speakerId, hint, savedNames) {
-  const label = speakerLabel(speakerId);
+// Объём речи спикера одной строкой. По нему лишний спикер, которого придумала диаризация,
+// виден сразу: у него единицы слов на фоне сотен. Доля меньше процента — «<1%», а не «0%».
+export function speakerVolume({ utterances, words, share }) {
+  const pct = share * 100;
+  return `реплик: ${utterances} · слов: ${words} (${pct > 0 && pct < 1 ? '<1' : Math.round(pct)}%)`;
+}
+
+// Варианты имени для спикера и вариант по умолчанию. assigned — [{id, label}] тех, кого уже прошли
+// в этой записи. Одно имя у двух спикеров объединяет их в транскрипте (assembleMarkdown склеивает
+// по имени) — так лишнего спикера диаризации приписывают человеку, чья это на самом деле речь.
+// Но объединённых из файла уже не разделить (только новой платной транскрипцией), поэтому Enter
+// не должен объединять по ошибке: по умолчанию — первое сохранённое имя, которое ещё никому не
+// дано, а если таких нет — своя метка («Оставить Speaker N»). Имена, уже данные в этой записи, и
+// метки спикеров, оставленных без имени, идут с пометкой «объединить» и сами не выбираются.
+export function speakerNameChoices(label, savedNames, assigned) {
+  const usedBy = (name) => assigned.filter(a => a.label === name).map(a => speakerLabel(a.id));
+  const names = [...new Set([...savedNames, ...assigned.map(a => a.label)])];
+  const choices = names.map((value) => {
+    const used = usedBy(value);
+    const same = used.length === 1 && used[0] === value; // спикер без имени: метка и есть «имя»
+    const note = same ? ' — тот же человек: объединить' : used.length ? ` — уже ${used.join(', ')}: объединить` : '';
+    return { value, note, merges: used.length > 0 };
+  });
+  return { choices, default: choices.find(c => !c.merges)?.value ?? label };
+}
+
+// Имя, набранное вручную. Если оно уже дано другому спикеру, это объединение — переспрашиваем:
+// два разных человека с одним именем (тёзки) иначе молча слились бы в одного.
+async function typeSpeakerName(message, label, assigned) {
+  while (true) {
+    const name = (await input({ message, default: label })).trim() || label;
+    const used = assigned.filter(a => a.label === name).map(a => speakerLabel(a.id));
+    if (name === label || used.length === 0) return name;
+    if (await yesNo(`«${name}» — уже ${used.join(', ')}. Это один человек — объединить?`, true)) return name;
+    console.log(chalk.dim('  Тогда дайте другое имя: спикеры с одинаковым именем объединяются.'));
+  }
+}
+
+// Имя одного спикера: без сохранённых имён — сразу ввод (Enter оставляет метку), с ними — список.
+async function askSpeakerName(preview, savedNames, assigned) {
+  const label = speakerLabel(preview.id);
+  // Подсказка — самая длинная реплика: по первой («Угу», «Привет») человека не узнать.
+  const hint = (preview.lines.find(l => l.longest) || preview.lines[0])?.text.slice(0, 60) || '';
   const msg = `${label} → (${hint}...):`;
-  if (savedNames.length === 0) {
-    return input({ message: msg, default: label });
-  }
-  const choices = savedNames.map(n => ({ name: n, value: n }));
-  choices.push({ name: chalk.dim('Ввести вручную...'), value: '__custom__' });
-  choices.push({ name: chalk.dim(`Оставить ${label}`), value: label });
-  const picked = await select({ message: msg, choices });
-  if (picked === '__custom__') {
-    return input({ message: `${label} →:`, default: label });
-  }
-  return picked;
+  if (savedNames.length === 0) return typeSpeakerName(msg, label, assigned);
+
+  const { choices, default: byDefault } = speakerNameChoices(label, savedNames, assigned);
+  const picked = await select({
+    message: msg,
+    choices: [
+      ...choices.map(c => ({ name: `${c.value}${chalk.dim(c.note)}`, value: c.value, short: c.value })),
+      { name: chalk.dim('Ввести вручную...'), value: '__custom__' },
+      { name: chalk.dim(`Оставить ${label}`), value: label },
+    ],
+    default: byDefault,
+  });
+  return picked === '__custom__' ? typeSpeakerName(`${label} →:`, label, assigned) : picked;
 }
 
 async function askSpeakerNames(previews) {
@@ -50,25 +94,36 @@ async function askSpeakerNames(previews) {
 
   console.log();
   console.log(chalk.cyan('  Найдены спикеры:'));
-  for (const { id, lines } of previews) {
+  for (const p of previews) {
     console.log();
-    console.log(`  ${chalk.bold(`${speakerLabel(id)}:`)}`);
-    for (const { text, start } of lines) {
-      console.log(`    ${chalk.dim(`[${formatTs(start)}]`)} ${text}`);
+    console.log(`  ${chalk.bold(speakerLabel(p.id))} ${chalk.dim(`· ${speakerVolume(p)}`)}`);
+    for (const { text, start, longest } of p.lines) {
+      console.log(`    ${chalk.dim(`[${formatTs(start)}]${longest ? ' самая длинная:' : ''}`)} ${text}`);
     }
   }
   console.log();
+  if (previews.length > 2) {
+    console.log(chalk.dim('  Лишний спикер? Дайте ему имя того, чья это речь, — реплики объединятся.'));
+  }
 
   const wantRename = await yesNo('Переименовать спикеров?', true);
   if (!wantRename) return {};
 
+  const assigned = [];
+  for (const p of previews) {
+    const name = await askSpeakerName(p, savedNames, assigned);
+    assigned.push({ id: p.id, label: name || speakerLabel(p.id) });
+  }
+
+  const groups = new Map();
+  for (const { id, label } of assigned) groups.set(label, [...(groups.get(label) || []), speakerLabel(id)]);
+  for (const [label, members] of groups) {
+    if (members.length > 1) console.log(chalk.dim(`  Объединены в «${label}»: ${members.join(' + ')}`));
+  }
+
   const names = {};
-  for (const { id, lines } of previews) {
-    const hint = lines[0]?.text.slice(0, 60) || '';
-    const name = await askSpeakerName(id, hint, savedNames);
-    if (name.trim() && name.trim() !== speakerLabel(id)) {
-      names[id] = name.trim();
-    }
+  for (const { id, label } of assigned) {
+    if (label !== speakerLabel(id)) names[id] = label;
   }
   return names;
 }
@@ -151,16 +206,18 @@ async function handleAssemblyAuthError(cfg) {
 
 // ─── UI ─────────────────────────────────────────────────────────────
 
-function showHeader() {
+// provider — чем пойдёт транскрипция: в шапке видно, какой провайдер сейчас выбран.
+function showHeader(provider) {
   const ver = getInstalledVersion();
   const v = ver ? ` v${ver}` : '';
-  const left = `  transcribe${v}`;
-  const pad = ' '.repeat(Math.max(0, 32 - left.length));
+  const pad = (text) => ' '.repeat(Math.max(0, 32 - text.length));
+  const title = `  transcribe${v}`;
+  const stack = `  ${providerName(provider)} + yt-dlp + ffmpeg`;
 
   console.log();
   console.log(chalk.cyan('  ╭────────────────────────────────╮'));
-  console.log(chalk.cyan('  │') + chalk.bold.cyan('  transcribe') + chalk.dim(v) + pad + chalk.cyan('│'));
-  console.log(chalk.cyan('  │') + chalk.dim('  Deepgram + yt-dlp + ffmpeg') + chalk.cyan('    │'));
+  console.log(chalk.cyan('  │') + chalk.bold.cyan('  transcribe') + chalk.dim(v) + pad(title) + chalk.cyan('│'));
+  console.log(chalk.cyan('  │') + chalk.dim(stack) + pad(stack) + chalk.cyan('│'));
   console.log(chalk.cyan('  ╰────────────────────────────────╯'));
   console.log();
 }
@@ -336,31 +393,59 @@ export function optionsFromConfig(cfg) {
   };
 }
 
-// Склейка реплик в быстром режиме. --no-merge важнее настройки: вызывающему
-// скрипту нужен один вывод на любой машине — блок со своим таймкодом на каждую
-// фразу, а склейку в конфиге каждый ставит под себя.
-export function quickModeMerge(args, cfg) {
-  return args.includes('--no-merge') ? false : optionsFromConfig(cfg).merge;
+// Опции запуска без меню (`transcribe <файл> [флаги]`): настройки из конфига, поверх — флаги
+// командной строки (flags — из parseArgs, args.js). Флаг важнее настройки: вызывающему скрипту
+// нужен один вывод на любой машине, а склейку и прочее в конфиге каждый ставит под себя.
+// Провайдер с флага приносит и свои опции из конфига (словарь AssemblyAI), поэтому сборка идёт
+// от конфига с подменённым провайдером; неверное правило замены — isConfigError, как в меню.
+// env — окружение: оттуда ключи, если их нет ни во флаге, ни в конфиге.
+//
+// Язык. Флаг -l — явный язык у любого провайдера; `-l auto` — автоопределение, у AssemblyAI
+// вместе с его отдельным переключателем assemblyAutoLang: просьба явная. Без флага Deepgram
+// берёт язык из конфига (так было до флагов, на это опираются скрипты), а AssemblyAI следует
+// Настройкам, как в меню: при авто — русский или автоопределение (assemblyAutoLang), устаревший
+// cfg.lang не используется (runTranscription).
+export function quickModeOptions(flags, cfg, env = process.env) {
+  const provider = flags.provider || cfg.provider || 'deepgram';
+  const opts = transcriptionOptionsFromConfig({ ...cfg, provider });
+
+  if (flags.lang === 'auto') { opts.autoLang = true; opts.assemblyAutoLang = true; }
+  else if (flags.lang) { opts.lang = flags.lang; opts.autoLang = false; }
+  else opts.autoLang = provider === 'assembly' && cfg.autoLang !== false;
+
+  for (const key of ['speakers', 'merge']) {
+    if (flags[key] !== undefined) opts[key] = flags[key];
+  }
+  // Имена дают спикерам: --rename включает их разделение, иначе вопрос молча не появился бы.
+  if (flags.rename) opts.speakers = true;
+  opts.numSpeakers = flags.speakersExpected || 0;
+
+  if (flags.model) {
+    if (provider === 'assembly') opts.speechModels = flags.model.split(',').map(m => m.trim()).filter(Boolean);
+    else opts.model = flags.model;
+  }
+  // --summary включает саммари и при выключенной настройке; без ключа Gemini callback пустой —
+  // вызывающий сообщает об этом до запуска.
+  if (flags.summary !== undefined) {
+    opts.summarize = flags.summary ? buildSummarizeCb({ ...cfg, summaryEnabled: true }) : undefined;
+  }
+  opts.apiKey = provider === 'assembly' ? '' : (flags.apiKey || cfg.apiKey || env.DEEPGRAM_API_KEY || '');
+  opts.assemblyKey = flags.assemblyKey || cfg.assemblyKey || env.ASSEMBLYAI_API_KEY || '';
+  return opts;
 }
 
-// Язык в быстром режиме. Флаг -l — явный язык у любого провайдера. Без флага Deepgram берёт
-// язык из конфига, а AssemblyAI следует Настройкам, как в меню: при авто — русский или
-// автоопределение (assemblyAutoLang), устаревший cfg.lang не используется (runTranscription).
-export function quickModeLanguage(args, cfg) {
-  const flag = getFlag(args, '-l') || getFlag(args, '--lang');
-  return {
-    lang: flag || cfg.lang || 'ru',
-    autoLang: !flag && (cfg.provider || 'deepgram') === 'assembly' && cfg.autoLang !== false,
-  };
-}
+const providerName = provider => (provider === 'assembly' ? 'AssemblyAI' : 'Deepgram');
 
 // Однострочная сводка активных опций — печатается перед запуском, чтобы было
-// видно, с чем пойдёт транскрипция, без лишнего промпта.
+// видно, с чем пойдёт транскрипция, без лишнего промпта. Показывает только то, что на запись
+// влияет: AssemblyAI размечает спикеров всегда, а «числа цифрами» — ручка Deepgram.
 function optionsSummary(opts) {
+  const assembly = opts.provider === 'assembly';
   return [
-    opts.speakers ? 'спикеры' : 'без спикеров',
+    providerName(opts.provider),
+    assembly || opts.speakers ? 'спикеры' : 'без спикеров',
     opts.merge ? 'склейка' : 'без склейки',
-    opts.numerals ? 'числа цифрами' : 'числа словами',
+    ...(assembly ? [] : [opts.numerals ? 'числа цифрами' : 'числа словами']),
     `язык: ${languageLabel(opts)}`,
   ].join(' · ');
 }
@@ -409,6 +494,15 @@ async function editTranscriptionOptions(cfg) {
   })}`));
 }
 
+// Папка по умолчанию, когда исходника на диске нет (ссылка, запись Meet): прошлая, а если её
+// нет или она пропала — домашняя. Подпись называет то, что на самом деле предложено.
+function fallbackOutputDir(cfg) {
+  const last = cfg.lastOutputDir || '';
+  return last && existsSync(last)
+    ? { dir: last, label: 'Прошлая папка' }
+    : { dir: homedir(), label: 'Домашняя папка' };
+}
+
 async function askOutputDir(cfg, defaultDir, label = 'Рядом с файлом') {
   const last = cfg.lastOutputDir || '';
   const choices = [
@@ -426,7 +520,7 @@ async function askOutputDir(cfg, defaultDir, label = 'Рядом с файлом
   else {
     console.log(chalk.dim('  Открываю диалог...'));
     dir = pickFolder(defaultDir);
-    if (!dir) { console.log(chalk.yellow('  Отменено, рядом с файлом.')); dir = defaultDir; }
+    if (!dir) { console.log(chalk.yellow(`  Отменено — сохраню в ${shorten(defaultDir)}.`)); dir = defaultDir; }
   }
   cfg.lastOutputDir = dir; saveConfig(cfg);
   return dir;
@@ -452,7 +546,7 @@ async function runFileMode(apiKey, opts, cfg) {
   const outputDir = await askOutputDir(cfg, dirname(filePath));
   opts = await withSpeakerCount(opts);
   console.log();
-  const out = await runTranscription(filePath, { ...opts, apiKey, outputDir, onSpeakers: opts.speakers ? askSpeakerNames : undefined });
+  const out = await runTranscription(filePath, { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
   if (out) await offerPostActions(out);
   return out;
 }
@@ -473,7 +567,7 @@ async function runBatchMode(apiKey, opts, cfg) {
   let anyOk = false;
   for (let i = 0; i < files.length; i++) {
     console.log(chalk.cyan(`── [${i+1}/${files.length}] ${basename(files[i])} ──`));
-    try { if (await runTranscription(files[i], { ...opts, apiKey, outputDir, onSpeakers: opts.speakers ? askSpeakerNames : undefined })) anyOk = true; }
+    try { if (await runTranscription(files[i], { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames })) anyOk = true; }
     catch (e) {
       if (e.isAuthError) throw e;
       console.log(chalk.red(`  Ошибка: ${e.message}`));
@@ -486,10 +580,11 @@ async function runBatchMode(apiKey, opts, cfg) {
 async function runUrlMode(apiKey, opts, cfg) {
   const url = await input({ message: 'Вставьте ссылку:' });
   if (!isUrl(url)) { console.log(chalk.red('  Нужна ссылка http(s)://')); return; }
-  const outputDir = await askOutputDir(cfg, cfg.lastOutputDir || homedir());
+  const fallback = fallbackOutputDir(cfg);
+  const outputDir = await askOutputDir(cfg, fallback.dir, fallback.label);
   opts = await withSpeakerCount(opts);
   console.log();
-  const out = await runTranscription(url.trim(), { ...opts, apiKey, outputDir, onSpeakers: opts.speakers ? askSpeakerNames : undefined });
+  const out = await runTranscription(url.trim(), { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
   if (out) await offerPostActions(out);
   return out;
 }
@@ -652,7 +747,8 @@ async function runMeetMode(apiKey, opts, cfg) {
   const { clean, isGeneric } = recordingName(selectedFile);
 
   // Куда сохранить
-  const outputDir = await askOutputDir(cfg, cfg.lastOutputDir || homedir(), 'Домашняя папка');
+  const fallback = fallbackOutputDir(cfg);
+  const outputDir = await askOutputDir(cfg, fallback.dir, fallback.label);
   opts = await withSpeakerCount({ ...opts, name: clean, nameIsGeneric: isGeneric });
 
   // Скачиваем во временную папку
@@ -662,7 +758,7 @@ async function runMeetMode(apiKey, opts, cfg) {
   try {
     const filePath = await downloadFile(drive, selectedFile.id, selectedFile.name, tmpDir);
     console.log();
-    out = await runTranscription(filePath, { ...opts, apiKey, outputDir, onSpeakers: opts.speakers ? askSpeakerNames : undefined });
+    out = await runTranscription(filePath, { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
     if (out) {
       if (cfg.renameDriveSource && isGeneric) await maybeRenameDriveSource(drive, selectedFile, out);
       await offerPostActions(out);
@@ -831,28 +927,43 @@ async function editRenameDriveSetting(cfg) {
 
 // ─── Настройки ──────────────────────────────────────────────────────
 
+// Цикл, а не одно действие: после действия остаёмся в Настройках. Иначе главное меню тут же
+// очищало экран, и вывод действия — «Показать текущие», итог обновления, «Сохранено» — никто не
+// успевал прочитать. Ctrl+C внутри действия возвращает сюда же, Ctrl+C в самом списке — в главное
+// меню (ловит interactiveMenu).
 async function editSettings(cfg) {
-  console.log();
-  const hasShortcut = shortcutExists();
-  const action = await select({
-    message: 'Настройки',
-    choices: [
-      { name: '🔑  Изменить API-ключ Deepgram', value: 'key' },
-      { name: `☁️   Провайдер транскрипции (${cfg.provider === 'assembly' ? 'AssemblyAI' : 'Deepgram'})`, value: 'provider' },
-      { name: '🎚  Опции транскрипции', value: 'options' },
-      { name: hasSaKey() ? '🔄  Заменить SA-ключ Google Drive' : '📂  Добавить SA-ключ Google Drive', value: 'sa' },
-      { name: `👤  Список спикеров (${(cfg.speakerNames||[]).length})`, value: 'speakers-list' },
-      { name: `🧠  Авто-саммари (${cfg.summaryEnabled ? 'вкл' : 'выкл'})`, value: 'summary' },
-      { name: `📛  Переименовывать запись Meet на Диске (${cfg.renameDriveSource ? 'вкл' : 'выкл'})`, value: 'rename-drive' },
-      { name: '📂  Сменить папку', value: 'dir' },
-      { name: hasShortcut ? '🗑️   Удалить ярлык' : '🖥️   Добавить ярлык', value: 'shortcut' },
-      { name: '🔄  Обновить transcribe до последней версии', value: 'upgrade' },
-      { name: '🔍  Показать текущие', value: 'show' },
-      { name: '↩️   Назад', value: 'back' },
-    ],
-  });
+  while (true) {
+    console.log();
+    const hasShortcut = shortcutExists();
+    const action = await select({
+      message: 'Настройки',
+      choices: [
+        { name: '🔑  Изменить API-ключ Deepgram', value: 'key' },
+        { name: `☁️   Провайдер транскрипции (${providerName(cfg.provider)})`, value: 'provider' },
+        { name: '🎚  Опции транскрипции', value: 'options' },
+        { name: hasSaKey() ? '🔄  Заменить SA-ключ Google Drive' : '📂  Добавить SA-ключ Google Drive', value: 'sa' },
+        { name: `👤  Список спикеров (${(cfg.speakerNames||[]).length})`, value: 'speakers-list' },
+        { name: `🧠  Авто-саммари (${cfg.summaryEnabled ? 'вкл' : 'выкл'})`, value: 'summary' },
+        { name: `📛  Переименовывать запись Meet на Диске (${cfg.renameDriveSource ? 'вкл' : 'выкл'})`, value: 'rename-drive' },
+        { name: '📂  Сменить папку', value: 'dir' },
+        { name: hasShortcut ? '🗑️   Удалить ярлык' : '🖥️   Добавить ярлык', value: 'shortcut' },
+        { name: '🔄  Обновить transcribe до последней версии', value: 'upgrade' },
+        { name: '🔍  Показать текущие', value: 'show' },
+        { name: '↩️   Назад', value: 'back' },
+      ],
+      pageSize: 12,
+    });
+    if (action === 'back') return;
+    try {
+      await runSettingsAction(action, cfg, hasShortcut);
+    } catch (e) {
+      if (!isExitPrompt(e)) throw e;
+      console.log(chalk.dim('\n  ↩ Назад в настройки'));
+    }
+  }
+}
 
-  if (action === 'back') return;
+async function runSettingsAction(action, cfg, hasShortcut) {
   if (action === 'key') {
     const k = await input({ message: 'Новый API-ключ:' });
     if (k.trim()) { cfg.apiKey = k.trim(); saveConfig(cfg); console.log(chalk.green('  Сохранено.')); }
@@ -909,20 +1020,19 @@ async function editSettings(cfg) {
     console.log(chalk.cyan('  │') + ` Конфиг:    ${CONFIG_PATH}`);
     console.log(chalk.cyan('  └──────────────────────────────────'));
   }
-  console.log();
 }
 
 // ─── Главное меню ───────────────────────────────────────────────────
 
 async function interactiveMenu() {
-  showHeader();
   const cfg = loadConfig();
+  showHeader(cfg.provider);
   await maybeOfferUpdate(cfg);
   let apiKey = '';
 
   while (true) {
     console.clear();
-    showHeader();
+    showHeader(cfg.provider);
 
     const choices = [
       { name: '📁  Файл → транскрипт', value: 'file' },
@@ -993,82 +1103,109 @@ async function interactiveMenu() {
 
 // ─── CLI ────────────────────────────────────────────────────────────
 
-export async function cli() {
-  const args = process.argv.slice(2);
-
-  if (args.includes('--install-shortcut')) { showHeader(); createShortcut(); return; }
-  if (args.includes('--remove-shortcut')) { showHeader(); removeShortcut() ? console.log(chalk.green('Удален.')) : console.log(chalk.yellow('Не найден.')); return; }
-
-  // Значения флагов (`-n 2`) не должны попадать в source: `transcribe -n 2 rec.mp3`
-  // иначе транскрибирует несуществующий файл «2».
-  const source = args.find((a, i) => !a.startsWith('-') && !VALUE_FLAGS.has(args[i - 1]));
-  if (source === 'upgrade' || args.includes('--upgrade')) { showHeader(); await runUpgrade(); return; }
-  if (!source) { await interactiveMenu(); return; }
-
-  // Быстрый режим
-  showHeader();
-  const cfg = loadConfig();
-  if (cfg.updateLatestSeen && compareVersions(cfg.updateLatestSeen, getInstalledVersion()) > 0) {
-    console.log(chalk.dim(`  ✨ Доступно обновление ${cfg.updateLatestSeen} — transcribe upgrade`));
+// Код выхода: 0 — готово, 1 — хотя бы один источник не обработан, 2 — ошибка в параметрах.
+export async function cli(argv = process.argv.slice(2)) {
+  const { command, sources, flags, errors } = parseArgs(argv);
+  if (errors.length) {
+    for (const e of errors) console.error(chalk.red(e));
+    console.error(chalk.dim('Справка: transcribe --help'));
+    process.exitCode = 2;
+    return;
   }
 
-  const { lang, autoLang } = quickModeLanguage(args, cfg);
-  const speakers = args.includes('--no-speakers') ? false
-    : (args.includes('-s') || args.includes('--speakers') || (cfg.speakers ?? true));
-  // Подсказка числа спикеров: в быстром режиме спросить негде, поэтому флагом.
-  const numSpeakers = Math.max(0, parseInt(getFlag(args, '-n') || getFlag(args, '--speakers-expected') || '0', 10) || 0);
-  if (numSpeakers && (cfg.provider || 'deepgram') !== 'assembly') {
-    console.log(chalk.dim('  -n игнорируется: у Deepgram нет подсказки числа спикеров.'));
-  }
-  const merge = quickModeMerge(args, cfg);
-  const outputDir = getFlag(args, '-o') || getFlag(args, '--output-dir') || (isUrl(source) ? process.cwd() : dirname(resolve(source)));
+  if (command === 'help') { showHelp(); return; }
+  if (command === 'version') { console.log(getInstalledVersion()); return; }
+  if (command === 'install-shortcut') { showHeader(loadConfig().provider); createShortcut(); return; }
+  if (command === 'remove-shortcut') { showHeader(loadConfig().provider); removeShortcut() ? console.log(chalk.green('Удален.')) : console.log(chalk.yellow('Не найден.')); return; }
+  if (command === 'upgrade') { showHeader(loadConfig().provider); await runUpgrade(); return; }
+  if (command === 'menu') { await interactiveMenu(); return; }
+  await runQuickMode(sources, flags);
+}
 
-  let opts;
+// Справка и то, с чем запуск пойдёт без флагов: настройки у каждого свои, а флаги их только
+// перебивают.
+function showHelp() {
+  console.log(helpText());
+  console.log();
   try {
-    opts = transcriptionOptionsFromConfig(cfg);
+    console.log(`Сейчас в Настройках: ${optionsSummary(quickModeOptions({}, loadConfig()))}`);
   } catch (e) {
     if (!e.isConfigError) throw e;
     console.log(chalk.red(e.message));
-    process.exitCode = 1;
-    return;
   }
-  const apiKey = opts.provider === 'assembly'
-    ? ''
-    : (getFlag(args, '--api-key') || cfg.apiKey || process.env.DEEPGRAM_API_KEY || '');
-  if (opts.provider === 'assembly' && !opts.assemblyKey) {
-    console.log(chalk.red('Для AssemblyAI задайте ключ в Настройках → Провайдер'));
-    process.exitCode = 1;
-    return;
-  }
-  if (opts.provider !== 'assembly' && !apiKey) {
-    console.log(chalk.red('Нужен DEEPGRAM_API_KEY.'));
-    process.exitCode = 1;
-    return;
-  }
-
-  let out;
-  try {
-    out = await runTranscription(source, {
-      ...opts,
-      speakers,
-      numSpeakers,
-      merge,
-      lang,
-      autoLang,                              // см. quickModeLanguage
-      apiKey,
-      outputDir,
-    });
-  } catch {
-    process.exitCode = 1;
-    return;
-  }
-  if (!out) process.exitCode = 1;
+  console.log(`Файл настроек: ${CONFIG_PATH}`);
 }
 
-// Флаги, за которыми идёт значение — нужны и getFlag, и резолву source.
-const VALUE_FLAGS = new Set(['-l', '--lang', '-o', '--output-dir', '-n', '--speakers-expected', '--api-key']);
+// Запуск без меню: каждый источник по очереди, с опциями из конфига и флагов. Ошибка одного
+// источника не останавливает остальные (как в batch-режиме меню); неверный ключ — останавливает,
+// с ним не пройдёт ни один. С -q в stdout идут только пути готовых файлов, ошибки — в stderr.
+async function runQuickMode(sources, flags) {
+  const quiet = !!flags.quiet;
+  const cfg = loadConfig();
+  const fail = (message) => { console.error(chalk.red(message)); process.exitCode = 1; };
 
-function getFlag(args, flag) {
-  const i = args.indexOf(flag);
-  return i !== -1 && i + 1 < args.length ? args[i + 1] : null;
+  let opts;
+  try {
+    opts = quickModeOptions(flags, cfg);
+  } catch (e) {
+    if (!e.isConfigError) throw e;
+    return fail(e.message);
+  }
+  if (opts.provider === 'assembly' && !opts.assemblyKey) {
+    return fail('Нужен ключ AssemblyAI: Настройки → Провайдер, флаг --assembly-key или переменная ASSEMBLYAI_API_KEY.');
+  }
+  if (opts.provider !== 'assembly' && !opts.apiKey) {
+    return fail('Нужен ключ Deepgram: Настройки, флаг --api-key или переменная DEEPGRAM_API_KEY.');
+  }
+  if (flags.summary && !opts.summarize) {
+    return fail('Для --summary нужен ключ Gemini: Настройки → Авто-саммари.');
+  }
+
+  // Имена спикеров спрашиваем только по флагу и только у человека: скрипту отвечать некому.
+  const rename = !!flags.rename && !quiet && process.stdin.isTTY === true;
+  if (flags.rename && !rename) console.error(chalk.dim('--rename пропущен: нужен интерактивный терминал и запуск без -q.'));
+
+  if (!quiet) {
+    showHeader(opts.provider);
+    if (cfg.updateLatestSeen && compareVersions(cfg.updateLatestSeen, getInstalledVersion()) > 0) {
+      console.log(chalk.dim(`  ✨ Доступно обновление ${cfg.updateLatestSeen} — transcribe upgrade`));
+    }
+    console.log(chalk.dim(`  Опции: ${optionsSummary(opts)}`));
+    if (opts.numSpeakers && opts.provider !== 'assembly') {
+      console.log(chalk.dim('  -n игнорируется: у Deepgram нет подсказки числа спикеров.'));
+    }
+  }
+
+  let failed = 0;
+  for (const [i, source] of sources.entries()) {
+    const url = isUrl(source);
+    if (sources.length > 1 && !quiet) {
+      console.log(chalk.cyan(`── [${i + 1}/${sources.length}] ${url ? source : basename(source)} ──`));
+    }
+    if (!url && !existsSync(source)) {
+      console.error(chalk.red(`Файл не найден: ${source}`));
+      failed++;
+      continue;
+    }
+    let out = null;
+    try {
+      out = await runTranscription(source, {
+        ...opts,
+        outputDir: flags.outputDir || (url ? process.cwd() : dirname(resolve(source))),
+        name: flags.name || '',
+        quiet,
+        onSpeakers: rename ? askSpeakerNames : undefined,
+        onError: quiet ? (e) => console.error(e.message) : undefined,
+        onWarning: quiet ? (message) => console.error(message) : undefined,
+      });
+    } catch (e) {
+      // runTranscription пробрасывает только ошибку ключа (и сам её уже показал).
+      if (!e.isAuthError) throw e;
+      failed += sources.length - i;
+      break;
+    }
+    if (!out) { failed++; continue; }
+    if (quiet) console.log(out);
+  }
+  if (failed) process.exitCode = 1;
 }

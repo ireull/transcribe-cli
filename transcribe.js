@@ -72,12 +72,13 @@ export function sanitizeFilename(name) {
   return c || 'transcript';
 }
 
-function checkBin(name, hint) {
+// Сам ничего не печатает: сообщение даёт вызывающий через Error — оно и так выводится (спиннером
+// или onError), а лишняя строка в stdout ломала тихий режим, где там только пути файлов.
+function checkBin(name) {
   try {
     execFileSync(platform() === 'win32' ? 'where' : 'which', [name], { stdio: 'pipe' });
     return true;
   } catch {
-    console.log(chalk.red(`${name} не найден. ${hint}`));
     return false;
   }
 }
@@ -97,7 +98,7 @@ function getVideoTitle(url) {
 }
 
 function downloadAudio(url, tmp) {
-  if (!checkBin('yt-dlp', 'pip install yt-dlp')) {
+  if (!checkBin('yt-dlp')) {
     throw new Error('yt-dlp не найден. Установите: pip install yt-dlp');
   }
   const out = join(tmp, 'audio.%(ext)s');
@@ -199,6 +200,18 @@ export async function callDeepgram(filePath, {
   return resp.json();
 }
 
+// Язык, который Deepgram определил сам (detect_language): «ru, уверенность 0.97». Он выбирает
+// один язык на всю запись; если ошибся, текст выходит мусором, и без этой строки непонятно почему.
+// Пусто, если язык был задан явно или в ответе его нет.
+export function detectedLanguage(data) {
+  const channel = data?.results?.channels?.[0];
+  if (!channel?.detected_language) return '';
+  const confidence = Number(channel.language_confidence);
+  return channel.language_confidence != null && Number.isFinite(confidence)
+    ? `${channel.detected_language}, уверенность ${confidence.toFixed(2)}`
+    : channel.detected_language;
+}
+
 export function formatMarkdown(data, speakers, title = '', speakerNames = {}, merge = true, summary = '') {
   const results = data?.results || {};
 
@@ -287,28 +300,59 @@ export function splitBySpeaker(utterances = []) {
   });
 }
 
-/**
- * Извлекает уникальных спикеров и несколько реплик каждого с таймстампами.
- * Возвращает [{id, lines: [{text, start}]}]
- */
-export function getSpeakerPreviews(data) {
-  const utterances = data?.results?.utterances || [];
-  const seen = new Map();
-  for (const u of utterances) {
-    const id = u.speaker;
-    if (id != null) {
-      if (!seen.has(id)) seen.set(id, []);
-      const lines = seen.get(id);
-      if (lines.length < 4) {
-        lines.push({ text: (u.transcript || '').trim(), start: u.start ?? 0 });
-      }
-    }
-  }
-  return [...seen.entries()].map(([id, lines]) => ({ id, lines }));
+// Строка превью не длиннее maxChars: режем по границе слова и ставим «…».
+function clipText(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const head = text.slice(0, maxChars + 1); // +1: пробел ровно на границе — тоже граница слова
+  const cut = head.lastIndexOf(' ');
+  return `${(cut > 0 ? head.slice(0, cut) : text.slice(0, maxChars)).trimEnd()}…`;
 }
 
-// quiet: для параллельных режимов (tree) — заменяем ora-спиннер заглушкой
-// (внешний прогресс ведёт вызывающий) и глушим финальный блок «Готово».
+/**
+ * Спикеры записи и реплики, по которым человека можно узнать по смыслу: `first` первых и самая
+ * длинная из остальных (у неё `longest: true`). Первые реплики лишнего спикера, которого
+ * придумала диаризация, — обрывки, а длинная фраза показывает, чья это на самом деле речь.
+ * Объём речи — `utterances`, `words`, `share` (доля слов записи) — по полному тексту; текст строк
+ * обрезается до `maxChars`: реплика AssemblyAI бывает на несколько минут. Пустые реплики не
+ * считаются. Порядок спикеров — по появлению, строк — по времени.
+ *
+ * Функцию импортирует оркестратор (карточка в Telegram берёт первые три строки) — форму
+ * `[{id, lines: [{text, start}]}]` не ломать, новые поля только добавлять.
+ *
+ * @returns {Array<{id:any, lines:Array<{text:string,start:number,longest?:boolean}>,
+ *                  utterances:number, words:number, share:number}>}
+ */
+export function getSpeakerPreviews(data, { first = 2, maxChars = 280 } = {}) {
+  const bySpeaker = new Map();
+  let totalWords = 0;
+  for (const u of data?.results?.utterances || []) {
+    if (u.speaker == null) continue;
+    const text = (u.transcript || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const words = text.split(' ').length;
+    totalWords += words;
+    if (!bySpeaker.has(u.speaker)) bySpeaker.set(u.speaker, { said: [], words: 0 });
+    const s = bySpeaker.get(u.speaker);
+    s.said.push({ text, start: u.start ?? 0 });
+    s.words += words;
+  }
+  return [...bySpeaker.entries()].map(([id, { said, words }]) => {
+    const lines = said.slice(0, first);
+    // Из одинаково длинных — более ранняя: строгое «больше» не даёт поздней её вытеснить.
+    const longest = said.slice(first).reduce((best, l) => (!best || l.text.length > best.text.length ? l : best), null);
+    if (longest) lines.push({ ...longest, longest: true });
+    return {
+      id,
+      lines: lines.map(l => ({ ...l, text: clipText(l.text, maxChars) })),
+      utterances: said.length,
+      words,
+      share: totalWords ? words / totalWords : 0,
+    };
+  });
+}
+
+// quiet: тихий режим (`transcribe -q`, тесты) — заменяем ora-спиннер заглушкой
+// (в stdout вызывающий печатает только путь) и глушим финальный блок «Готово».
 function noopSpinner() {
   // Покрываем все методы ora, которые может дёрнуть runTranscription — иначе будущий
   // spinner.warn/info/stopAndPersist упал бы только в quiet-режиме (асимметричный баг).
@@ -325,8 +369,12 @@ function noopSpinner() {
 // Язык: language_detection уходит, только если включены и autoLang, и assemblyAutoLang (замер
 // 06.12.2026 — README). Авто в UI без assemblyAutoLang — русский: cfg.lang при включённом авто
 // в UI не меняется и мог остаться от прошлого явного выбора. Без авто — явный lang (флаг -l).
-export async function runTranscription(source, { speakers, lang, autoLang = false, numerals = true, merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, assemblyAutoLang = false, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, summarize, name = '', nameIsGeneric = false, quiet = false }) {
+// quiet — без спиннера и итогового блока (тихий режим CLI `-q`, тесты). Спиннер и консоль тогда
+// молчат, поэтому ошибка, из-за которой транскрипта нет, приходит через onError(e), а
+// предупреждения (саммари не получилось, запись ушла на запасную модель) — через onWarning(text).
+export async function runTranscription(source, { speakers, lang, autoLang = false, numerals = true, merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, assemblyAutoLang = false, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, onError, onWarning, summarize, name = '', nameIsGeneric = false, quiet = false }) {
   const tmp = makeTmp();
+  const warn = (message) => { if (quiet) onWarning?.(message); else console.log(chalk.yellow(`  ${message}`)); };
   // Сигналы SIGINT/SIGTERM обрабатываются глобально в makeTmp — он почистит tmp
   // через activeTmpDirs, так что локальный handler больше не нужен.
 
@@ -385,8 +433,8 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
       spinner.text = chalk.cyan(numSpeakers > 0 ? `AssemblyAI (${numSpeakers} спикеров)...` : 'AssemblyAI (транскрипт + спикеры)...');
       spinner.start();
       const assemblyLang = autoLang && !assemblyAutoLang ? 'ru' : lang;
-      if (Array.isArray(keyterms) && limitKeyterms(keyterms).length < keyterms.length && !quiet) {
-        console.log(chalk.yellow(`  Словарь: в запрос уйдёт ${limitKeyterms(keyterms).length} из ${keyterms.length} терминов — у AssemblyAI лимит 200 фраз до 6 слов, повторы и пустые выпадают.`));
+      if (Array.isArray(keyterms) && limitKeyterms(keyterms).length < keyterms.length) {
+        warn(`Словарь: в запрос уйдёт ${limitKeyterms(keyterms).length} из ${keyterms.length} терминов — у AssemblyAI лимит 200 фраз до 6 слов, повторы и пустые выпадают.`);
       }
       const result = await transcribeToUtterances({
         uploadUrl, lang: assemblyLang, detectLanguage: autoLang && assemblyAutoLang, diarization: true,
@@ -395,11 +443,11 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
         log: m => { spinner.text = chalk.cyan(`AssemblyAI: ${m}`); },
       });
       spinner.succeed(`AssemblyAI: ${result.speakers} спикеров${result.speechModel ? `, модель ${result.speechModel}` : ''}`);
-      if (result.diarizationFallback && !quiet) {
-        console.log(chalk.yellow('  Диаризация не разделила реплики — таймстампы проставлены по абзацам, спикеры не размечены.'));
+      if (result.diarizationFallback) {
+        warn('Диаризация не разделила реплики — таймстампы проставлены по абзацам, спикеры не размечены.');
       }
-      if (isRussianOnUniversal2(result.speechModel, result.language || assemblyLang) && !quiet) {
-        console.log(chalk.yellow(`  Внимание: ${UNIVERSAL2_WARNING}`));
+      if (isRussianOnUniversal2(result.speechModel, result.language || assemblyLang)) {
+        warn(`Внимание: ${UNIVERSAL2_WARNING}`);
       }
       if (result.replacements && !quiet) {
         console.log(chalk.dim(`  Замены по словарю: ${result.replacements}`));
@@ -417,15 +465,22 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
       spinner.text = chalk.cyan(`Транскрибирую (${mb} MB)...`);
       raw = await callDeepgram(audioPath, { model, lang, autoLang, speakers, numerals, apiKey });
       if (speakers && raw.results?.utterances) raw.results.utterances = splitBySpeaker(raw.results.utterances);
-      spinner.succeed('Транскрибировано');
+      const detected = autoLang ? detectedLanguage(raw) : '';
+      spinner.succeed(detected ? `Транскрибировано · язык: ${detected}` : 'Транскрибировано');
     }
 
-    // Переименование спикеров
+    // Переименование спикеров. Транскрипт уже получен и оплачен: отмена вопроса (Ctrl+C) или
+    // сбой в нём не должны его стоить — сохраняем с метками по умолчанию.
     let speakerNames = {};
     if (speakers && onSpeakers) {
       const previews = getSpeakerPreviews(raw);
       if (previews.length > 1) {
-        speakerNames = await onSpeakers(previews);
+        try {
+          speakerNames = (await onSpeakers(previews)) || {};
+        } catch (e) {
+          const why = e?.name === 'ExitPromptError' ? 'отменено' : e.message;
+          warn(`Имена спикеров не заданы (${why}) — сохраняю с метками по умолчанию.`);
+        }
       }
     }
 
@@ -448,6 +503,7 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
         spinner.succeed('Краткое содержание готово');
       } catch (e) {
         spinner.fail(chalk.yellow(`Саммари пропущено: ${e.message}`));
+        if (quiet) onWarning?.(`Саммари пропущено: ${e.message}`);
       }
     }
 
@@ -482,6 +538,7 @@ export async function runTranscription(source, { speakers, lang, autoLang = fals
     return outPath;
   } catch (e) {
     spinner.fail(chalk.red(e.message));
+    onError?.(e);
     if (e.isAuthError) throw e;
     return null;
   } finally {
