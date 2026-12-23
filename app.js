@@ -11,7 +11,7 @@ import { pickFile, pickFiles, pickFolder, pickJsonFile, openFile, revealFile, co
 import { createShortcut, removeShortcut, shortcutExists } from './shortcut.js';
 import { runTranscription, isUrl, makeTmp, cleanTmp, formatTs, speakerLabel } from './transcribe.js';
 import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, formatSize, formatDate, recordingName, describeRoots, describeCounts } from './gdrive.js';
-import { compileReplacements } from './vocabulary.js';
+import { compileReplacements, deepgramKeyterms } from './vocabulary.js';
 import { runUpgrade, checkForUpdate, getInstalledVersion, compareVersions } from './upgrade.js';
 import { parseArgs, helpText } from './args.js';
 
@@ -124,10 +124,13 @@ async function askSpeakerNames(previews) {
 
 // Спрашиваем ДО запуска: AssemblyAI принимает speakers_expected только при
 // сабмите, поэтому уточнение постфактум означало бы вторую платную транскрипцию.
+// Deepgram число спикеров не принимает вовсе — у него оно работает после распознавания:
+// остаются самые говорящие, реплики лишних раздаются им (limitSpeakers в transcribe.js).
+// Вопрос один на оба провайдера: человеку важно, сколько людей в записи, а не как это устроено.
 // «Не знаю» стоит первым и выбирается одним Enter — это самый частый ответ.
-async function askSpeakersExpected() {
+async function askSpeakersExpected(provider) {
   const choices = [
-    { name: 'Не знаю / неважно — определить автоматически', value: 0 },
+    { name: provider === 'assembly' ? 'Не знаю / неважно — определить автоматически' : 'Не знаю / неважно — сколько найдётся', value: 0 },
     { name: '1 — монолог, лекция, стрим', value: 1 },
     { name: '2 — интервью, созвон вдвоём', value: 2 },
     { name: '3', value: 3 },
@@ -143,11 +146,17 @@ async function askSpeakersExpected() {
   return 0;
 }
 
-// Подмешивает подсказку в опции. Вызывается в каждом режиме после выбора
+// Подмешивает число спикеров в опции. Вызывается в каждом режиме после выбора
 // источника — чтобы вопрос стоял рядом со стартом, а не в начале навигации.
 async function withSpeakerCount(opts) {
-  if (opts.provider !== 'assembly') return opts;
-  return { ...opts, numSpeakers: await askSpeakersExpected() };
+  if (!asksSpeakerCount(opts)) return opts;
+  return { ...opts, numSpeakers: await askSpeakersExpected(opts.provider) };
+}
+
+// Нужен ли вопрос о числе спикеров: AssemblyAI размечает спикеров всегда, а Deepgram без
+// разделения спикеров число ни к чему.
+export function asksSpeakerCount(opts) {
+  return opts.provider === 'assembly' || !!opts.speakers;
 }
 
 // ─── Обработка ошибки ключа Deepgram ────────────────────────────────
@@ -333,7 +342,7 @@ async function ensureProviderKey(cfg) {
 // конвертации и загрузки, а не на каждом файле пакета.
 function transcriptionOptionsFromConfig(cfg) {
   const provider = cfg.provider || 'deepgram';
-  const opts = { ...optionsFromConfig(cfg), ...(provider === 'assembly' ? assemblyOptionsFromConfig(cfg) : {}) };
+  const opts = { ...optionsFromConfig(cfg), ...(provider === 'assembly' ? assemblyOptionsFromConfig(cfg) : deepgramOptionsFromConfig(cfg)) };
   opts.provider = provider;
   opts.assemblyKey = cfg.assemblyKey;
   return opts;
@@ -357,6 +366,21 @@ export function assemblyOptionsFromConfig(cfg) {
     throw Object.assign(new Error(`Конфиг ${CONFIG_PATH}: ${e.message}`), { isConfigError: true });
   }
   return opts;
+}
+
+// Словарь Deepgram из конфига: массив — ровно он, [] — не слать; не массив (null по умолчанию) —
+// undefined, то есть встроенный из vocabulary.js (как и у AssemblyAI, чтобы в конфиге не застывала
+// старая копия). Ключ свой, а не assemblyKeyterms: лимиты и состав у словарей разные.
+export function deepgramOptionsFromConfig(cfg) {
+  return { keyterms: Array.isArray(cfg.deepgramKeyterms) ? cfg.deepgramKeyterms : undefined };
+}
+
+// Словарь Deepgram для экрана «Окружение»: что уйдёт в запрос при текущих настройках.
+export function dictionaryLabel(cfg) {
+  const { keyterms } = deepgramOptionsFromConfig(cfg);
+  const size = deepgramKeyterms(keyterms, optionsFromConfig(cfg).lang).length;
+  if (keyterms) return size ? `свой, терминов: ${size}` : 'выключен — свой список пуст';
+  return size ? `встроенный, терминов: ${size}` : 'нет — встроенный только для русского и авто';
 }
 
 // Язык в сводках: 'auto' человеку показываем как «авто».
@@ -415,7 +439,16 @@ const providerName = provider => (provider === 'assembly' ? 'AssemblyAI' : 'Deep
 // видно, с чем пойдёт транскрипция, без лишнего промпта. Показывает то, что на запись влияет:
 // AssemblyAI размечает спикеров всегда, какой бы ни была настройка.
 function optionsSummary(opts) {
-  return `${providerName(opts.provider)} · ${describeOptions(opts)}`;
+  return `${providerName(opts.provider)} · ${describeOptions(opts)}${dictionaryNote(opts)}`;
+}
+
+// Словарь Deepgram — платная добавка к минуте, поэтому в сводке видно, что он уйдёт и какого
+// размера. Сколько терминов уйдёт на самом деле, решает deepgramKeyterms (свой список или
+// встроенный для русского и авто); другие модели, кроме nova-3, словарь не принимают.
+export function dictionaryNote(opts) {
+  if (opts.provider === 'assembly' || !/^nova-3/.test(opts.model || 'nova-3')) return '';
+  const size = deepgramKeyterms(opts.keyterms, opts.lang).length;
+  return size ? ` · словарь: ${size}` : '';
 }
 
 function describeOptions(opts) {
@@ -461,7 +494,7 @@ async function editTranscriptionOptions(cfg) {
   cfg.mergeUtterances = picked.includes('merge');
   cfg.lang = lang;
   saveConfig(cfg);
-  console.log(chalk.green(`  Сохранено: ${optionsSummary({ ...optionsFromConfig(cfg), provider: cfg.provider })}`));
+  console.log(chalk.green(`  Сохранено: ${optionsSummary({ ...optionsFromConfig(cfg), ...deepgramOptionsFromConfig(cfg), provider: cfg.provider })}`));
 }
 
 // Папка по умолчанию, когда исходника на диске нет (ссылка, запись Meet): прошлая, а если её
@@ -880,6 +913,7 @@ async function runSettingsAction(action, cfg, hasShortcut) {
     console.log(chalk.cyan('  │') + ` Язык:      ${languageLabel(optionsFromConfig(cfg).lang)}`);
     console.log(chalk.cyan('  │') + ` Спикеры:   ${cfg.speakers!==false?'да':'нет'}`);
     console.log(chalk.cyan('  │') + ` Склейка реплик: ${cfg.mergeUtterances!==false?'да':'нет'}`);
+    if (cfg.provider !== 'assembly') console.log(chalk.cyan('  │') + ` Словарь Deepgram: ${dictionaryLabel(cfg)}`);
     console.log(chalk.cyan('  │') + ` Прошлая папка: ${cfg.lastOutputDir||chalk.dim('нет')}`);
     console.log(chalk.cyan('  │') + ` Ярлык:     ${shortcutExists()?chalk.green('✓ есть'):chalk.dim('нет')}`);
     console.log(chalk.cyan('  │') + ` SA-ключ Google Drive:   ${hasSaKey()?chalk.green('✓')+' '+getSaKeyPath():chalk.dim('нет')}`);
@@ -1036,8 +1070,8 @@ async function runQuickMode(sources, flags) {
       console.log(chalk.dim(`  ✨ Доступно обновление ${cfg.updateLatestSeen} — transcribe upgrade`));
     }
     console.log(chalk.dim(`  Опции: ${optionsSummary(opts)}`));
-    if (opts.numSpeakers && opts.provider !== 'assembly') {
-      console.log(chalk.dim('  -n игнорируется: у Deepgram нет подсказки числа спикеров.'));
+    if (opts.numSpeakers && opts.provider !== 'assembly' && !opts.speakers) {
+      console.log(chalk.dim('  -n у Deepgram работает только с разделением спикеров, а оно выключено.'));
     }
   }
 

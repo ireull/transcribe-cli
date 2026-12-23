@@ -23,6 +23,7 @@ test('loadConfig: дефолты при отсутствии файла', () => 
   assert.equal(cfg.mergeUtterances, true);
   assert.equal(cfg.provider, 'deepgram');
   assert.deepEqual(cfg.assemblyReplacements, []);
+  assert.strictEqual(cfg.deepgramKeyterms, null); // встроенный словарь Deepgram
 });
 
 test('saveConfig → loadConfig: round-trip', () => {

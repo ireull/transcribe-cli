@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { parseArgs } from '../args.js';
+import { parseArgs, helpText } from '../args.js';
 
 // Разбор командной строки: `transcribe <файл|ссылка>... [флаги]` запускает транскрипцию без меню.
 // Чем это ломается: значение флага принимают за файл, опечатку во флаге молча пропускают, а
@@ -122,4 +122,12 @@ test('parseArgs: флаги запуска без источника — оши�
 test('parseArgs: --name — только для одного источника', () => {
   assert.equal(run('a.mp3', '--name', 'Созвон').flags.name, 'Созвон');
   assert.match(run('a.mp3', 'b.mp3', '--name', 'Созвон').errors[0], /--name/);
+});
+
+// Число спикеров понимают оба провайдера, но по-разному: AssemblyAI ищет столько, Deepgram
+// раздаёт реплики лишних. Справка должна говорить про обоих — раньше флаг у Deepgram не работал.
+test('helpText: число спикеров описано для обоих провайдеров', () => {
+  const line = helpText().split('\n').find(l => l.includes('--speakers-expected'));
+  assert.match(line, /AssemblyAI/);
+  assert.match(line, /Deepgram/);
 });

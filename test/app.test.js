@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 
 import {
   optionsFromConfig, quickModeOptions, assemblyOptionsFromConfig, languageLabel, speakerVolume, speakerNameChoices,
+  dictionaryNote, dictionaryLabel, asksSpeakerCount,
 } from '../app.js';
 import { parseArgs } from '../args.js';
+import { DEEPGRAM_KEYTERMS } from '../vocabulary.js';
 
 // Опции перед запуском не спрашиваются — runTranscription получает их из конфига через
 // optionsFromConfig. Семантика: отсутствие ключа = вкл (только явный false выключает),
@@ -88,6 +90,19 @@ test('quickModeOptions: -p меняет провайдера на один за�
   assert.equal(back.provider, 'deepgram');
   assert.equal(back.apiKey, 'dg');
   assert.equal(back.keyterms, undefined);
+});
+
+// Словарь у каждого провайдера свой: deepgramKeyterms — для Deepgram, assemblyKeyterms — для AssemblyAI.
+// Не массив (null по умолчанию) — undefined, то есть встроенный: обновление пакета приносит новый.
+test('quickModeOptions: словарь Deepgram из конфига — массив как есть, иначе встроенный', () => {
+  assert.equal(quick([]).keyterms, undefined);
+  assert.equal(quick([], { deepgramKeyterms: null }).keyterms, undefined);
+  assert.equal(quick([], { deepgramKeyterms: 'мусор' }).keyterms, undefined);
+  assert.deepEqual(quick([], { deepgramKeyterms: ['Свой'] }).keyterms, ['Свой']);
+  assert.deepEqual(quick([], { deepgramKeyterms: [] }).keyterms, []);
+  const cfg = { provider: 'assembly', assemblyKeyterms: ['собес'], deepgramKeyterms: ['Свой'] };
+  assert.deepEqual(quick([], cfg).keyterms, ['собес']);
+  assert.deepEqual(quick(['-p', 'deepgram'], cfg).keyterms, ['Свой']);
 });
 
 test('quickModeOptions: ключ — флаг, затем конфиг, затем переменная среды', () => {
@@ -199,4 +214,37 @@ test('speakerNameChoices: свободных имён нет — по умолч
 test('languageLabel: auto — «авто», код языка — как есть', () => {
   assert.equal(languageLabel('auto'), 'авто');
   assert.equal(languageLabel('en'), 'en');
+});
+
+// Словарь Deepgram — платная добавка к минуте: в сводке перед запуском должно быть видно, что он
+// уйдёт в запрос, а на экране «Окружение» — какой именно.
+test('dictionaryNote: словарь Deepgram виден в сводке ровно тогда, когда он уйдёт в запрос', () => {
+  const note = (opts) => dictionaryNote({ provider: 'deepgram', lang: 'ru', ...opts });
+  assert.equal(note({}), ` · словарь: ${DEEPGRAM_KEYTERMS.length}`);
+  assert.equal(note({ lang: 'auto' }), ` · словарь: ${DEEPGRAM_KEYTERMS.length}`);
+  assert.equal(note({ lang: 'en' }), '');
+  assert.equal(note({ lang: 'en', keyterms: ['Свой', 'Ещё', 'Свой'] }), ' · словарь: 2');
+  assert.equal(note({ keyterms: [] }), '');
+  assert.equal(note({ model: 'nova-2' }), ''); // словарь понимает только nova-3
+  assert.equal(note({ provider: 'assembly' }), '');
+});
+
+test('dictionaryLabel: встроенный, свой, выключенный и «не для этого языка»', () => {
+  assert.equal(dictionaryLabel({}), `встроенный, терминов: ${DEEPGRAM_KEYTERMS.length}`);
+  assert.equal(dictionaryLabel({ lang: 'Auto' }), `встроенный, терминов: ${DEEPGRAM_KEYTERMS.length}`);
+  assert.equal(dictionaryLabel({ lang: 'en' }), 'нет — встроенный только для русского и авто');
+  assert.equal(dictionaryLabel({ lang: 'en', deepgramKeyterms: ['Свой'] }), 'свой, терминов: 1');
+  assert.equal(dictionaryLabel({ lang: 'ru', deepgramKeyterms: [] }), 'выключен — свой список пуст');
+  assert.equal(dictionaryLabel({ lang: 'ru', deepgramKeyterms: [7, ''] }), 'выключен — свой список пуст');
+});
+
+// Вопрос о числе спикеров перед запуском: AssemblyAI размечает спикеров всегда, а Deepgram число
+// нужно только при включённом разделении — без него спрашивать не о чем.
+test('asksSpeakerCount: AssemblyAI — всегда, Deepgram — только с разделением спикеров', () => {
+  assert.equal(asksSpeakerCount({ provider: 'assembly', speakers: false }), true);
+  assert.equal(asksSpeakerCount({ provider: 'assembly', speakers: true }), true);
+  assert.equal(asksSpeakerCount({ provider: 'deepgram', speakers: true }), true);
+  assert.equal(asksSpeakerCount({ provider: 'deepgram', speakers: false }), false);
+  assert.equal(asksSpeakerCount({ speakers: true }), true);
+  assert.equal(asksSpeakerCount({}), false);
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   ASSEMBLY_KEYTERMS, ASSEMBLY_KEYTERMS_LIMIT, ASSEMBLY_KEYTERM_MAX_WORDS, ASSEMBLY_REPLACEMENTS,
-  ASSEMBLY_SPEECH_MODELS, applyReplacements, compileReplacements, limitKeyterms,
+  ASSEMBLY_SPEECH_MODELS, DEEPGRAM_KEYTERMS, applyReplacements, compileReplacements, deepgramKeyterms, limitKeyterms,
 } from '../vocabulary.js';
 
 const RULES = compileReplacements(ASSEMBLY_REPLACEMENTS);
@@ -91,4 +91,58 @@ test('applyReplacements: совпадение нулевой длины не з�
   // (?=\s) проходит проверку компиляции, но между двумя пробелами совпадает с пустотой.
   const rules = compileReplacements([{ from: '(?=\\s)', to: 'X' }]);
   assert.deepEqual(applyReplacements('a  b', rules), { text: 'a  b', count: 0 });
+});
+
+// ─── Словарь Deepgram ───────────────────────────────────────────────────────
+
+test('deepgramKeyterms: встроенный словарь — для русского и автоопределения, с другим языком его нет', () => {
+  assert.deepEqual(deepgramKeyterms(undefined, 'ru'), DEEPGRAM_KEYTERMS);
+  assert.deepEqual(deepgramKeyterms(null, 'ru-RU'), DEEPGRAM_KEYTERMS);
+  assert.deepEqual(deepgramKeyterms(undefined, 'auto'), DEEPGRAM_KEYTERMS);
+  assert.deepEqual(deepgramKeyterms('мусор', 'RU'), DEEPGRAM_KEYTERMS);
+  assert.deepEqual(deepgramKeyterms(undefined, 'en'), []);
+  assert.deepEqual(deepgramKeyterms(undefined, 'multi'), []);
+  assert.deepEqual(deepgramKeyterms(undefined, ''), []);
+  assert.deepEqual(deepgramKeyterms(undefined, undefined), []);
+});
+
+test('deepgramKeyterms: свой список — ровно он при любом языке: без пустых, повторов и не-строк', () => {
+  assert.deepEqual(deepgramKeyterms([' Свой термин ', 'Свой термин', '', '  ', 7, null, 'Q&A'], 'en'), ['Свой термин', 'Q&A']);
+  assert.deepEqual(deepgramKeyterms(['Свой'], 'ru'), ['Свой']);
+  assert.deepEqual(deepgramKeyterms([], 'ru'), []);
+});
+
+// Лимит Deepgram — 500 токенов на запрос, и считает он их токенизатором языка записи: в русской
+// записи дороги латинские буквы, в английской и прочих — кириллические. Оценки — калибровка
+// 23.12.2026 (сколько букв Deepgram принимал сверх списка, nova-3): токенов на букву латиницы и
+// кириллицы. Точного счётчика нет, поэтому держим запас 20 %: тест ловит разросшийся список, а не
+// заменяет проверку живым запросом (см. комментарий к DEEPGRAM_KEYTERMS).
+const TOKENS_PER_LETTER = {
+  ru: { latin: 0.67, cyrillic: 0.57 },
+  en: { latin: 0.40, cyrillic: 2.3 },
+  'другие языки на латинице (худший — pl)': { latin: 0.60, cyrillic: 2.7 },
+  multi: { latin: 0.84, cyrillic: 1.2 },
+};
+
+test('словарь Deepgram: помещается в лимит 500 токенов на любом языке записи с запасом', () => {
+  const text = DEEPGRAM_KEYTERMS.join('');
+  const latin = text.replace(/[^A-Za-z0-9]/g, '').length;
+  const cyrillic = text.replace(/[^а-яёА-ЯЁ]/g, '').length;
+  for (const [lang, cost] of Object.entries(TOKENS_PER_LETTER)) {
+    const tokens = latin * cost.latin + cyrillic * cost.cyrillic;
+    assert.ok(tokens <= 400, `${lang}: около ${Math.round(tokens)} токенов из 500 — список разросся, проверьте живым запросом`);
+  }
+});
+
+test('словарь Deepgram: названия без повторов, в рекомендованном объёме, без кириллических двойников', () => {
+  assert.equal(new Set(DEEPGRAM_KEYTERMS).size, DEEPGRAM_KEYTERMS.length);
+  assert.deepEqual(deepgramKeyterms(DEEPGRAM_KEYTERMS, 'ru'), DEEPGRAM_KEYTERMS); // уже чистый
+  assert.ok(DEEPGRAM_KEYTERMS.length >= 20 && DEEPGRAM_KEYTERMS.length <= 50, 'Deepgram советует 20–50 терминов: добавляя новый, уберите менее нужный');
+  for (const term of ['Claude Code', 'Claude', 'LinkedIn', 'Offer Studio', 'Grow Global', 'стратсессия']) {
+    assert.ok(DEEPGRAM_KEYTERMS.includes(term), term);
+  }
+  // «Клод» и «Кодекс» у AssemblyAI — подсказки, которые потом правят замены; у Deepgram замен нет,
+  // и такая подсказка закрепила бы кириллическое написание.
+  assert.ok(!DEEPGRAM_KEYTERMS.includes('Клод'));
+  assert.ok(!DEEPGRAM_KEYTERMS.includes('Кодекс'));
 });

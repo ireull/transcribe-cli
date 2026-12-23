@@ -9,7 +9,7 @@ import {
   DIRECT_AUDIO, MIME_MAP, convertToOpus, assembleMarkdown, transcribeToUtterances, uploadForAssembly,
   isRussianOnUniversal2, UNIVERSAL2_WARNING,
 } from './engine.js';
-import { compileReplacements, limitKeyterms } from './vocabulary.js';
+import { compileReplacements, deepgramKeyterms, limitKeyterms } from './vocabulary.js';
 import { fetchWithTimeout, withRetry } from './http.js';
 
 // Реэкспорт ядровых утилит — публичная поверхность transcribe.js не меняется
@@ -137,7 +137,10 @@ function downloadAudio(url, tmp) {
 // НЕ комбинируется с legacy `diarize=true` (Deepgram отклонит запрос при обоих).
 // numerals: «двадцать три» → «23». При smart_format=true на вывод не влияет — числа цифрами
 // даёт уже он (замер 23.12.2026 на nova-3, русский); параметр остаётся для вызывающих.
-export function buildDeepgramParams({ model = 'nova-3', lang, autoLang, speakers, numerals }) {
+// keyterms — словарь терминов: по параметру keyterm на термин (запятые и переводы строк внутри
+// одного параметра Deepgram молча считает одним термином). Его понимает только nova-3 — любая
+// другая модель отвечает 400, поэтому с ней словарь не шлём.
+export function buildDeepgramParams({ model = 'nova-3', lang, autoLang, speakers, numerals, keyterms = [] }) {
   const params = new URLSearchParams({
     model, smart_format: 'true', punctuate: 'true', paragraphs: 'true', utterances: 'true',
   });
@@ -145,18 +148,23 @@ export function buildDeepgramParams({ model = 'nova-3', lang, autoLang, speakers
   else params.set('language', lang);
   if (speakers) params.set('diarize_model', 'latest');
   if (numerals) params.set('numerals', 'true');
+  if (/^nova-3/.test(model) && Array.isArray(keyterms)) for (const term of keyterms) params.append('keyterm', term);
   return params;
 }
 
+// keyterms по умолчанию нет: вызывающие без него (оркестратор) получают прежний запрос. Отказ
+// из-за словаря (400 с упоминанием keyterm) — ошибка с isKeytermError, а если словарь не поместился
+// в лимит — ещё и с isKeytermLimit: запрос отклонён до распознавания, вызывающий может повторить
+// его без словаря.
 export async function callDeepgram(filePath, {
-  model, lang, autoLang, speakers, numerals, apiKey,
+  model, lang, autoLang, speakers, numerals, keyterms, apiKey,
   timeoutMs = DEEPGRAM_TIMEOUT_MS,
   retryAttempts = 3,
   retryBaseMs = 1000,
 }) {
   const ext = extname(filePath).toLowerCase();
   const size = statSync(filePath).size;
-  const params = buildDeepgramParams({ model, lang, autoLang, speakers, numerals });
+  const params = buildDeepgramParams({ model, lang, autoLang, speakers, numerals, keyterms });
 
   let resp;
   try {
@@ -196,6 +204,13 @@ export async function callDeepgram(filePath, {
     if (resp.status === 413) throw new Error('Deepgram: файл слишком большой. Попробуйте обрезать аудио');
     if (resp.status === 429) throw new Error('Deepgram: слишком много запросов. Подождите минуту');
     if (resp.status >= 500) throw new Error(`Deepgram: сервер недоступен (${resp.status}). Попробуйте позже`);
+    if (resp.status === 400 && /keyterm/i.test(msg)) {
+      const isKeytermLimit = /keyterm limit/i.test(msg);
+      throw Object.assign(
+        new Error(isKeytermLimit ? 'Deepgram: словарь терминов не помещается в лимит — 500 токенов на запрос' : `Deepgram не принял словарь терминов: ${msg}`),
+        { isKeytermError: true, isKeytermLimit },
+      );
+    }
     throw new Error(`Deepgram (${resp.status}): ${msg}`);
   }
   return resp.json();
@@ -299,6 +314,104 @@ export function splitBySpeaker(utterances = []) {
   });
 }
 
+// ─── Число спикеров у Deepgram ──────────────────────────────────────────────
+// Подсказать число спикеров Deepgram нельзя, а лишних он находит часто: на записи двоих — трое, и
+// у третьего обрывки чужих фраз да отдельные «угу». Когда число известно, оставляем самых
+// говорящих, а реплики остальных раздаём. Кому — решают правила ниже; они выбраны замером
+// 23.12.2026 на двух созвонах вдвоём (55 серий лишних реплик, сверка с уже принятыми
+// расшифровками): «отдать предыдущему» совпало в 62 % серий (57 % слов), эти правила — в 80 %
+// (85 % слов). Почти весь выигрыш даёт правило про собеседника; лишние реплики там — 2–4 % слов.
+
+// Конец фразы. Запятая фразу не заканчивает: «Но с другой стороны, / мы это не тестировали».
+const ENDS_PHRASE = /[.!?…][»"'”’)\]]*$/;
+// Оборванное начало: «Тогда...» — человек запнулся и начал заново.
+const TRAILS_OFF = /(?:\.\.\.|…)[»"'”’)\]]*$/;
+
+const textOf = u => String(u?.transcript ?? '').trim();
+const wordCount = u => (textOf(u) ? textOf(u).split(/\s+/).length : 0);
+
+// Вторая реплика продолжает первую посреди фразы: та не закончена, эта начинается со строчной.
+function continuesPhrase(before, after) {
+  return !!before && !!after && !ENDS_PHRASE.test(before) && /^\p{Ll}/u.test(after);
+}
+
+// Кому из оставленных спикеров отдать серию лишних реплик. prev и next — реплики оставленных
+// спикеров вокруг серии (с края записи одной из них нет).
+function foldTarget(prev, run, next, kept) {
+  if (!prev) return next.speaker;
+  if (!next) return prev.speaker;
+  const first = textOf(run[0]);
+  const last = textOf(run.at(-1));
+  if (continuesPhrase(textOf(prev), first)) return prev.speaker;   // конец чужой фразы
+  if (continuesPhrase(last, textOf(next))) return next.speaker;    // начало чужой фразы
+  if (TRAILS_OFF.test(last)) return next.speaker;                  // запнулся и начал заново
+  // Законченная реплика посреди речи одного человека — вопрос или «угу» его собеседника. Когда
+  // оставлено не двое, собеседника не угадать.
+  if (prev.speaker === next.speaker && kept.length === 2) return kept.find(id => id !== prev.speaker);
+  return prev.speaker;
+}
+
+/**
+ * Оставляет в записи не больше `max` спикеров: самых говорящих (по словам; при равенстве — того,
+ * кто заговорил раньше). Реплики остальных раздаются оставленным — см. foldTarget; подряд идущие
+ * лишние реплики уходят одной серией. Числовые метки (Deepgram) после этого идут подряд по
+ * появлению: иначе на записи двоих остались бы «Speaker 1» и «Speaker 3».
+ *
+ * Только убирает лишних: разделить спикеров, которых диаризация слила, нельзя. Вход не меняется.
+ *
+ * @param {Array<{speaker:any, transcript:string, words?:Array}>} utterances
+ * @param {number} max  0 (и всё, что меньше одного или не число) — не ограничивать
+ * @returns {{utterances:Array, found:number, folded:Array<{id:any, words:number, share:number}>}}
+ *   found — сколько спикеров было; folded — убранные спикеры с объёмом речи (share — доля слов
+ *   записи). Нечего убирать — тот же массив и пустой folded.
+ */
+export function limitSpeakers(utterances = [], max = 0) {
+  const volume = new Map(); // спикер → слов; порядок ключей — порядок появления
+  let total = 0;
+  for (const u of utterances) {
+    volume.set(u.speaker, (volume.get(u.speaker) || 0) + wordCount(u));
+    total += wordCount(u);
+  }
+  const found = volume.size;
+  // Сюда может прийти не только целое из -n: дробное число — как целое, меньше одного и не число —
+  // не ограничивать. Падать нельзя: транскрипт уже получен и оплачен.
+  const limit = Math.floor(Number(max));
+  if (!(limit >= 1) || found <= limit) return { utterances, found, folded: [] };
+
+  // Сортируем номера, а не сами метки: метка может быть и undefined, а его sort всегда ставит в конец.
+  const ids = [...volume.keys()];
+  const ranked = ids.map((_, i) => i).sort((a, b) => volume.get(ids[b]) - volume.get(ids[a]) || a - b).map(i => ids[i]);
+  const kept = ranked.slice(0, limit);
+  const folded = ranked.slice(limit).map(id => ({ id, words: volume.get(id), share: total ? volume.get(id) / total : 0 }));
+  const isKept = u => kept.includes(u.speaker);
+
+  const target = utterances.map(u => u.speaker);
+  for (let i = 0; i < utterances.length; i++) {
+    if (isKept(utterances[i])) continue;
+    let j = i;
+    while (j + 1 < utterances.length && !isKept(utterances[j + 1])) j++;
+    const to = foldTarget(utterances[i - 1], utterances.slice(i, j + 1), utterances[j + 1], kept);
+    for (let k = i; k <= j; k++) target[k] = to;
+    i = j;
+  }
+
+  // Числовые метки — подряд по появлению; буквенные оставляем как есть.
+  const renumber = new Map();
+  if (kept.every(id => Number.isInteger(id))) {
+    for (const id of target) if (!renumber.has(id)) renumber.set(id, renumber.size);
+  }
+  const relabel = id => (renumber.has(id) ? renumber.get(id) : id);
+  return {
+    found,
+    folded,
+    utterances: utterances.map((u, i) => {
+      const speaker = relabel(target[i]);
+      if (speaker === u.speaker) return u;
+      return { ...u, speaker, ...(Array.isArray(u.words) ? { words: u.words.map(w => ({ ...w, speaker })) } : {}) };
+    }),
+  };
+}
+
 // Строка превью не длиннее maxChars: режем по границе слова и ставим «…».
 function clipText(text, maxChars) {
   if (text.length <= maxChars) return text;
@@ -350,6 +463,43 @@ export function getSpeakerPreviews(data, { first = 2, maxChars = 280 } = {}) {
   });
 }
 
+// Русское склонение по числу: plural(2, 'спикер', 'спикера', 'спикеров').
+function plural(n, one, few, many) {
+  const tens = Math.abs(n) % 100, units = Math.abs(n) % 10;
+  if (tens > 10 && tens < 20) return many;
+  return units === 1 ? one : units >= 2 && units <= 4 ? few : many;
+}
+
+// Доля в процентах для сообщений: меньше процента — «<1», как в превью спикеров.
+const percent = share => (share > 0 && share < 0.01 ? '<1' : String(Math.round(share * 100)));
+
+// Спикер с такой долей слов среди убранных — скорее ошибка в числе спикеров, чем выдумка
+// диаризации: на замере лишние спикеры занимали до 4 % слов записи (медиана по архиву — 1,4 %).
+const SUSPICIOUS_FOLDED_SHARE = 0.1;
+
+// Что сделало ограничение числа спикеров у Deepgram (limitSpeakers) — человеку. Сводка печатается
+// только в обычном режиме, а два случая — предупреждения и в тихом: спикеров нашлось меньше, чем
+// просили (ограничение только убирает лишних, разделить слившихся нельзя), и среди убранных
+// спикер с заметной долей речи.
+function reportSpeakerLimit({ found, folded }, max, { warn, quiet }) {
+  if (found < max) {
+    if (found > 0) {
+      warn(`Deepgram различил ${found} ${plural(found, 'спикера', 'спикеров', 'спикеров')} из ${max}: число спикеров ему подсказать нельзя. Такую запись лучше разделит AssemblyAI — ему число задаётся до распознавания.`);
+    }
+    return;
+  }
+  if (!folded.length) return;
+  const words = folded.reduce((sum, f) => sum + f.words, 0);
+  const share = folded.reduce((sum, f) => sum + f.share, 0);
+  if (!quiet) {
+    console.log(chalk.dim(`  Спикеров: ${found} → ${max}. Реплики лишних (${words} ${plural(words, 'слово', 'слова', 'слов')}, ${percent(share)}% записи) отданы оставшимся.`));
+  }
+  const biggest = Math.max(...folded.map(f => f.share));
+  if (biggest >= SUSPICIOUS_FOLDED_SHARE) {
+    warn(`Среди лишних спикер с ${percent(biggest)}% слов — возможно, говорящих больше ${max}.`);
+  }
+}
+
 // quiet: тихий режим (`transcribe -q`, тесты) — заменяем ora-спиннер заглушкой
 // (в stdout вызывающий печатает только путь) и глушим финальный блок «Готово».
 function noopSpinner() {
@@ -368,6 +518,9 @@ function noopSpinner() {
 // AssemblyAI: speechModels/keyterms/replacements/extraReplacements — переопределения из конфига;
 // undefined — встроенный словарь (vocabulary.js; уходит для русского и при 'auto' — см.
 // transcribeToUtterances).
+// Deepgram: keyterms — тот же смысл (свой список или встроенный DEEPGRAM_KEYTERMS, см.
+// deepgramKeyterms). numSpeakers — число спикеров: AssemblyAI получает его подсказкой до
+// распознавания, у Deepgram лишние спикеры убираются из ответа (limitSpeakers).
 // quiet — без спиннера и итогового блока (тихий режим CLI `-q`, тесты). Спиннер и консоль тогда
 // молчат, поэтому ошибка, из-за которой транскрипта нет, приходит через onError(e), а
 // предупреждения (запись ушла на запасную модель, диаризация схлопнулась) — через onWarning(text).
@@ -461,11 +614,37 @@ export async function runTranscription(source, { speakers, lang = 'ru', merge = 
         spinner.start();
       }
       const mb = (statSync(audioPath).size / 1048576).toFixed(1);
-      spinner.text = chalk.cyan(`Транскрибирую (${mb} MB)...`);
-      raw = await callDeepgram(audioPath, { model, lang, autoLang: auto, speakers, numerals: true, apiKey });
-      if (speakers && raw.results?.utterances) raw.results.utterances = splitBySpeaker(raw.results.utterances);
+      // Словарь терминов: свой список из конфига или встроенный (для русского и автоопределения).
+      const terms = /^nova-3/.test(model) ? deepgramKeyterms(keyterms, lang) : [];
+      spinner.text = chalk.cyan(`Транскрибирую (${mb} MB${terms.length ? `, словарь: ${terms.length}` : ''})...`);
+      const request = { model, lang, autoLang: auto, speakers, numerals: true, apiKey };
+      try {
+        raw = await callDeepgram(audioPath, { ...request, keyterms: terms });
+      } catch (e) {
+        // Повтор — только когда запрос отклонён из-за словаря, который мы сами и послали; любая
+        // другая ошибка идёт обычным путём, без второго аплоада.
+        if (!e.isKeytermError || !terms.length) throw e;
+        // Лимит словаря Deepgram считает в токенах языка записи: список, который проходит для
+        // русской записи, может не пройти для записи на другом языке. Запрос отклонён до
+        // распознавания — повторяем без словаря, а не теряем транскрипт.
+        spinner.stop();
+        warn(e.isKeytermLimit
+          ? `Словарь терминов не поместился в лимит Deepgram для языка этой записи — распознаю без словаря.${Array.isArray(keyterms) ? ' Сократите deepgramKeyterms в конфиге.' : ''}`
+          : `${e.message} — распознаю без словаря.`);
+        spinner.text = chalk.cyan(`Транскрибирую (${mb} MB)...`);
+        spinner.start();
+        raw = await callDeepgram(audioPath, request);
+      }
+      let limited = null;
+      if (speakers && raw.results?.utterances) {
+        raw.results.utterances = splitBySpeaker(raw.results.utterances);
+        // Число спикеров Deepgram подсказать нельзя — лишних убираем уже из ответа.
+        limited = limitSpeakers(raw.results.utterances, numSpeakers);
+        raw.results.utterances = limited.utterances;
+      }
       const detected = auto ? detectedLanguage(raw) : '';
       spinner.succeed(detected ? `Транскрибировано · язык: ${detected}` : 'Транскрибировано');
+      if (limited && numSpeakers > 0) reportSpeakerLimit(limited, numSpeakers, { warn, quiet });
     }
 
     // Переименование спикеров. Транскрипт уже получен и оплачен: отмена вопроса (Ctrl+C) или
