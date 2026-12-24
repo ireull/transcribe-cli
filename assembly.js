@@ -151,13 +151,17 @@ export async function uploadAssembly(audioPath, {
 // названия инструментов, имена. Пустые и не переданные параметры в запрос не попадают.
 // mergeFragments — обрывки диаризации вливаются в фразу следующего спикера (attachFragments);
 // replacements — правила {from, to} поверх текста реплик (vocabulary.js, ASSEMBLY_REPLACEMENTS).
-// По умолчанию оба выключены: вызывающие без этих опций получают текст как раньше.
+// relabel — сверка спикеров по голосу: async (words, { speakers }) → { utterances, …числа } или null,
+// если сверять нечего (собирает её CLI: voices.js + voiceprint.js). В результате voiceCheck — числа
+// сверки или { error }, если она не удалась: реплики тогда остаются как у AssemblyAI.
+// По умолчанию все три выключены: вызывающие без этих опций получают ответ как раньше.
 export async function transcribeAssembly(audioPath, {
   apiKey, lang = 'ru', detectLanguage = false, speakersExpected = 0, log = () => {},
   speechModels = [],
   keyterms = [],
   mergeFragments = false,
   replacements = [],
+  relabel = null,
   pollIntervalMs = 3000,
   pollTimeoutMs = 60 * 60000, // дедлайн всего поллинга; иначе завис job = завис вызывающий
   uploadTimeoutMs = UPLOAD_TIMEOUT_MS,
@@ -185,7 +189,11 @@ export async function transcribeAssembly(audioPath, {
   const submitBody = { audio_url: upload_url, speaker_labels: true };
   if (detectLanguage) submitBody.language_detection = true; // авто-язык; language_code НЕ слать
   else submitBody.language_code = lang; // ручной язык
-  if (speakersExpected > 0) submitBody.speakers_expected = speakersExpected;
+  // Точное число — жёсткий предел: если AssemblyAI приняла одного человека в разной обстановке за
+  // нескольких, лишние метки она приклеивает к чужим (замер 24.12.2026: до 12 % слов записи не у
+  // того). С relabel просим «не меньше», а лишние метки сводятся по голосу.
+  if (relabel && speakersExpected > 1) submitBody.speaker_options = { min_speakers_expected: speakersExpected };
+  else if (speakersExpected > 0) submitBody.speakers_expected = speakersExpected;
   if (speechModels?.length) submitBody.speech_models = speechModels;
   if (keyterms?.length) submitBody.keyterms_prompt = keyterms;
   const sub = await withRetry(
@@ -302,8 +310,33 @@ export async function transcribeAssembly(audioPath, {
     }
   }
 
-  // 6. Обрывки — к фразе следующего спикера, затем замены по словарю (обе опции по умолчанию выкл).
-  if (mergeFragments && !keepsOwnBoundaries(t.speech_model_used)) utterances = attachFragments(utterances);
+  // 6. Сверка спикеров по голосу. Транскрипт уже получен и оплачен: её сбой его не стоит.
+  let voiceCheck = null;
+  if (relabel && !diarizationFallback) {
+    const words = (t.words || []).map(w => ({
+      text: w.text, speaker: w.speaker, start: w.start / 1000, end: w.end / 1000,
+    }));
+    try {
+      // После сверки реплики собираются из слов заново, а текст меняться не должен.
+      const text = utterances.map(u => u.transcript).join(' ');
+      if (!words.every(w => w.speaker) || words.map(w => w.text).join(' ') !== text) {
+        throw new Error('слова ответа AssemblyAI не складываются в её реплики');
+      }
+      const checked = await relabel(words, { speakers: speakersExpected });
+      if (checked) {
+        const { utterances: byVoice, ...stats } = checked;
+        utterances = byVoice;
+        voiceCheck = { ...stats, words: words.length };
+      }
+    } catch (e) {
+      voiceCheck = { error: e.message };
+    }
+  }
+
+  // 7. Обрывки — к фразе следующего спикера (границы, сверенные по голосу, уже на месте), затем
+  //    замены по словарю.
+  const voiced = voiceCheck && !voiceCheck.error;
+  if (mergeFragments && !voiced && !keepsOwnBoundaries(t.speech_model_used)) utterances = attachFragments(utterances);
   let replaced = 0;
   if (rules.length) {
     utterances = utterances.map(u => {
@@ -323,5 +356,6 @@ export async function transcribeAssembly(audioPath, {
     // Язык записи: заданный или определённый AssemblyAI (language_code в ответе).
     language: t.language_code || '',
     replacements: replaced,
+    voiceCheck,
   };
 }

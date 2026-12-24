@@ -10,6 +10,7 @@ import { loadConfig, saveConfig, CONFIG_PATH } from './config.js';
 import { pickFile, pickFiles, pickFolder, pickJsonFile, openFile, revealFile, copyToClipboard } from './dialogs.js';
 import { createShortcut, removeShortcut, shortcutExists } from './shortcut.js';
 import { runTranscription, isUrl, makeTmp, cleanTmp, formatTs, speakerLabel } from './transcribe.js';
+import { prepareVoiceCheck } from './voiceprint.js';
 import { hasSaKey, getSaKeyPath, importSaKey, getMeetRecordings, downloadFile, formatDate, recordingMeta, recordingName, describeRoots, describeCounts } from './gdrive.js';
 import { compileReplacements, deepgramKeyterms } from './vocabulary.js';
 import { runUpgrade, checkForUpdate, getInstalledVersion, compareVersions } from './upgrade.js';
@@ -121,6 +122,9 @@ async function askSpeakerNames(previews) {
 }
 
 // ─── Число спикеров ─────────────────────────────────────────────────
+
+// Распознавание для всех режимов CLI: спикеры AssemblyAI сверяются по голосу (voices.js).
+const transcribe = (source, opts) => runTranscription(source, { ...opts, voices: prepareVoiceCheck });
 
 // Спрашиваем ДО запуска: AssemblyAI принимает speakers_expected только при
 // сабмите, поэтому уточнение постфактум означало бы вторую платную транскрипцию.
@@ -553,7 +557,7 @@ async function runFileMode(apiKey, opts, cfg) {
   const outputDir = await askOutputDir(cfg, dirname(filePath));
   opts = await withSpeakerCount(opts);
   console.log();
-  const out = await runTranscription(filePath, { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
+  const out = await transcribe(filePath, { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
   if (out) await offerPostActions(out);
   return out;
 }
@@ -574,7 +578,7 @@ async function runBatchMode(apiKey, opts, cfg) {
   let anyOk = false;
   for (let i = 0; i < files.length; i++) {
     console.log(chalk.cyan(`── [${i+1}/${files.length}] ${basename(files[i])} ──`));
-    try { if (await runTranscription(files[i], { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames })) anyOk = true; }
+    try { if (await transcribe(files[i], { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames })) anyOk = true; }
     catch (e) {
       if (e.isAuthError) throw e;
       console.log(chalk.red(`  Ошибка: ${e.message}`));
@@ -591,7 +595,7 @@ async function runUrlMode(apiKey, opts, cfg) {
   const outputDir = await askOutputDir(cfg, fallback.dir, fallback.label);
   opts = await withSpeakerCount(opts);
   console.log();
-  const out = await runTranscription(url.trim(), { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
+  const out = await transcribe(url.trim(), { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
   if (out) await offerPostActions(out);
   return out;
 }
@@ -744,7 +748,7 @@ async function runMeetMode(apiKey, opts, cfg) {
   try {
     const filePath = await downloadFile(drive, selectedFile.id, selectedFile.name, tmpDir);
     console.log();
-    out = await runTranscription(filePath, { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
+    out = await transcribe(filePath, { ...opts, apiKey, outputDir, onSpeakers: askSpeakerNames });
     if (out) await offerPostActions(out);
   } catch (e) {
     if (e.isAuthError) throw e;
@@ -1092,7 +1096,7 @@ async function runQuickMode(sources, flags) {
     }
     let out = null;
     try {
-      out = await runTranscription(source, {
+      out = await transcribe(source, {
         ...opts,
         outputDir: flags.outputDir || (url ? process.cwd() : dirname(resolve(source))),
         name: flags.name || '',

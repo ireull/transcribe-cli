@@ -7,6 +7,7 @@ import {
   formatTs, sanitizeFilename, isUrl, getSpeakerPreviews, splitBySpeaker, limitSpeakers, speakerLabel,
   formatMarkdown, buildDeepgramParams, opusEncodeArgs,
   runTranscription, callDeepgram, detectedLanguage, findWordGaps, suspiciousGaps,
+  describeVoiceCheck,
 } from '../transcribe.js';
 import { assembleMarkdown } from '../engine.js';
 import { ASSEMBLY_KEYTERMS, DEEPGRAM_KEYTERMS } from '../vocabulary.js';
@@ -1468,6 +1469,135 @@ test('runTranscription: AssemblyAI — для русского stt-3-7 и сло
   assert.match(md, /\*\*Speaker A\*\* \[00:00\]\nНу что, как там Claude\?\n/);
   assert.match(md, /\*\*Speaker B\*\* \[00:02\]\nДа в\n/);
   assert.match(md, /\*\*Speaker A\*\* \[00:02\]\nOffer Studio всё есть, проверь\.\n/);
+});
+
+// Разговор двоих, где AssemblyAI опоздала со сменой спикера: «Возьму две порции.» — слова A, а
+// достались B. voices — подставная сверка: вектор куска — чьих слов в нём больше.
+function lateChange({ late = 'B' } = {}) {
+  const turns = [];
+  for (let i = 0; i < 10; i++) turns.push(i % 2 ? ['B', 'B', 'Да я тоже так думаю и всегда так делал раньше.'] : ['A', 'A', 'Вот смотри что у нас получается по этому вопросу сегодня.']);
+  turns.push(['B', 'B', 'Нет, не надо.'], ['A', late, 'Возьму две порции.'], ['A', 'A', 'Проверь, что я выбрал, пока не отправил.']);
+  const words = [];
+  const truth = [];
+  for (const [who, speaker, text] of turns) for (const t of text.split(' ')) {
+    const start = words.length ? words.at(-1).end + (/[.]$/.test(words.at(-1).text) ? 500 : 0) : 0;
+    words.push({ text: t, start, end: start + 400, speaker });
+    truth.push(who);
+  }
+  const utterances = [];
+  for (const w of words) {
+    const last = utterances.at(-1);
+    if (last?.speaker === w.speaker) Object.assign(last, { end: w.end, text: `${last.text} ${w.text}` });
+    else utterances.push({ speaker: w.speaker, start: w.start, end: w.end, text: w.text });
+  }
+  const embed = async (from, to) => {
+    const v = [0, 0];
+    words.forEach((w, i) => { v[truth[i] === 'A' ? 0 : 1] += Math.max(0, Math.min(to, w.end / 1000) - Math.max(from, w.start / 1000)); });
+    const n = Math.hypot(...v);
+    return n ? Float32Array.from(v, (x) => x / n) : null;
+  };
+  return { done: { ...DIALOG, audio_duration: 60, words, utterances }, embed };
+}
+
+test('runTranscription: AssemblyAI — спикеры сверяются по голосу, слова возвращаются тому, кто их сказал', async () => {
+  const { done, embed } = lateChange();
+  const asked = [];
+  const voices = async (arg) => { asked.push(arg); return { embed }; };
+  const { calls, md, printed } = await runAssembly(done, { voices, numSpeakers: 2, quiet: false });
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].audioPath, /a\.opus$/);
+  assert.ok(asked[0].tmp);
+  // Число людей — нижняя граница: лишние метки CLI сведёт сам.
+  assert.deepEqual(calls.submitBody.speaker_options, { min_speakers_expected: 2 });
+  assert.match(md, /раньше\. Нет, не надо\.\n\n\*\*Speaker A\*\* \[[\d:]+\]\nВозьму две порции\. Проверь, что я выбрал, пока не отправил\.\n/);
+  assert.match(printed.join('\n'), /Спикеры сверены по голосу: другому человеку передано 3 % слов/);
+});
+
+test('runTranscription: сверка по голосу не готова — распознавание идёт как раньше, с предупреждением', async () => {
+  const { done } = lateChange();
+  const warned = [];
+  const voices = async () => { throw new Error('не скачалась модель голоса'); };
+  const { calls, md } = await runAssembly(done, { voices, numSpeakers: 2, onWarning: (m) => warned.push(m) });
+  assert.equal(calls.submitBody.speakers_expected, 2);
+  assert.ok(!('speaker_options' in calls.submitBody));
+  assert.match(md, /Нет, не надо\. Возьму две порции\.\n/);
+  assert.match(warned.join('\n'), /не будут сверены по голосу: не скачалась модель голоса/);
+});
+
+test('runTranscription: сверка сорвалась на готовом ответе — транскрипт сохраняется с разметкой AssemblyAI', async () => {
+  const { done } = lateChange();
+  const warned = [];
+  const voices = async () => ({ embed: async () => { throw new Error('сбой расчёта'); } });
+  const { out, md } = await runAssembly(done, { voices, numSpeakers: 2, onWarning: (m) => warned.push(m) });
+  assert.ok(out);
+  assert.match(md, /Нет, не надо\. Возьму две порции\.\n/);
+  assert.match(warned.join('\n'), /Спикеры не сверены по голосу: сбой расчёта\. Разметка — как у AssemblyAI\.$/);
+});
+
+test('runTranscription: один спикер и Deepgram — сверка по голосу не готовится', async () => {
+  let asked = 0;
+  const voices = async () => { asked++; return { embed: async () => null }; };
+  const { calls } = await runAssembly(DIALOG, { voices, numSpeakers: 1 });
+  assert.equal(calls.submitBody.speakers_expected, 1);
+  await runAssembly({}, { voices, provider: 'deepgram', apiKey: 'k' });
+  assert.equal(asked, 0);
+});
+
+test('runTranscription: сверка подтвердила разметку — в тихом режиме ни строки, предупреждений нет', async () => {
+  const { done, embed } = lateChange({ late: 'A' }); // разметка верная
+  let asked = 0;
+  const warned = [];
+  const said = [];
+  const orig = console.log;
+  console.log = (...a) => said.push(a.join(' '));
+  try {
+    const voices = async () => ({ embed: (...a) => { asked++; return embed(...a); } });
+    await runAssembly(done, { voices, numSpeakers: 2, onWarning: (m) => warned.push(m) });
+  } finally { console.log = orig; }
+  assert.ok(asked > 0);
+  assert.deepEqual(warned, []);
+  assert.deepEqual(said, []);
+});
+
+test('runTranscription: сверка сорвалась, а меток больше, чем людей, — подсказка, что с ними делать', async () => {
+  const { done } = lateChange();
+  const third = done.words.map((w, i) => (i > 80 ? { ...w, speaker: 'C' } : w)); // лимита в запросе уже нет
+  const utterances = [
+    { speaker: 'A', start: 0, end: 1, text: third.slice(0, 40).map((w) => w.text).join(' ') },
+    { speaker: 'B', start: 1, end: 2, text: third.slice(40, 81).map((w) => w.text).join(' ') },
+    { speaker: 'C', start: 2, end: 3, text: third.slice(81).map((w) => w.text).join(' ') },
+  ];
+  const warned = [];
+  const voices = async () => ({ embed: async () => { throw new Error('сбой расчёта'); } });
+  await runAssembly({ ...done, words: third, utterances }, { voices, numSpeakers: 2, onWarning: (m) => warned.push(m) });
+  assert.match(warned.join('\n'), /Разметка — как у AssemblyAI, спикеров в ней 3: лишних можно объединить, дав им одно имя\./);
+});
+
+test('runTranscription: Ctrl+C во время сверки прерывает только её — оплаченная расшифровка сохраняется', async () => {
+  const { done, embed } = lateChange();
+  const warned = [];
+  let calls = 0;
+  const voices = async () => ({
+    embed: async (...a) => {
+      if (++calls === 5) process.emit('SIGINT'); // обработчик ставит makeTmp; без отмены он бы завершил процесс
+      return embed(...a);
+    },
+  });
+  const { out, md } = await runAssembly(done, { voices, numSpeakers: 2, onWarning: (m) => warned.push(m) });
+  assert.ok(out);
+  assert.equal(calls, 5);
+  assert.match(md, /Нет, не надо\. Возьму две порции\.\n/); // разметка AssemblyAI
+  assert.match(warned.join('\n'), /Спикеры не сверены по голосу: прервано\./);
+});
+
+test('describeVoiceCheck: говорит, что именно проверено', () => {
+  const say = (x) => describeVoiceCheck({ found: 2, speakers: 2, moved: 0, words: 1000, checked: true, ...x });
+  assert.equal(say({}), 'слова на своих местах');
+  assert.equal(say({ moved: 41 }), 'другому человеку передано 4 % слов');
+  assert.equal(say({ moved: 3 }), 'другому человеку передано меньше 1 % слов');
+  assert.equal(say({ found: 7, moved: 41 }), 'меток было 7, людей 2, другому человеку передано 4 % слов');
+  assert.equal(say({ checked: false }), 'голоса не различить, слова — как у AssemblyAI');
+  assert.equal(say({ found: 3, checked: false }), 'меток было 3, людей 2, голоса не различить, слова — как у AssemblyAI');
 });
 
 // lang: 'auto' — язык определяет AssemblyAI. Определению тоже нужна stt-3-7 (иначе русский уйдёт

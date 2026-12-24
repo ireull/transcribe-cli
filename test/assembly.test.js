@@ -503,6 +503,114 @@ test('transcribeAssembly: mergeFragments не трогает реплики stt-
   assert.deepEqual(fallback.utterances.map(u => [u.speaker, u.transcript]), [['B', 'Если хармози прав во всём, как обычно.']]);
 });
 
+// relabel — сверка спикеров по голосу (voices.js), её передаёт CLI. Слова ответа — с меткой и временем.
+const WORDED = {
+  status: 'completed', audio_duration: 9, speech_model_used: 'assemblyai-stt-3-7', language_code: 'ru',
+  utterances: [
+    { speaker: 'B', start: 0, end: 2000, text: 'Да. Смотри, хармози' },
+    { speaker: 'A', start: 2000, end: 3000, text: 'прав.' },
+  ],
+  words: [
+    { text: 'Да.', start: 0, end: 500, speaker: 'B', confidence: 0.9 },
+    { text: 'Смотри,', start: 900, end: 1500, speaker: 'B', confidence: 0.9 },
+    { text: 'хармози', start: 1500, end: 2000, speaker: 'B', confidence: 0.9 },
+    { text: 'прав.', start: 2000, end: 3000, speaker: 'A', confidence: 0.9 },
+  ],
+};
+
+test('transcribeAssembly: relabel получает слова в секундах, его реплики идут в результат', async () => {
+  fakeApi([() => res(200, WORDED)]);
+  const seen = [];
+  const relabel = async (words, opts) => {
+    seen.push([words, opts]);
+    return {
+      utterances: [
+        { speaker: 'B', start: 0, end: 0.5, transcript: 'Да.' },
+        { speaker: 'A', start: 0.9, end: 3, transcript: 'Смотри, хармози прав.' },
+      ],
+      found: 2, speakers: 2, moved: 2,
+    };
+  };
+  const r = await transcribeAssembly(audio, { ...OPTS, speakersExpected: 2, relabel, mergeFragments: true, replacements: ASSEMBLY_REPLACEMENTS });
+  assert.deepEqual(seen[0][0][1], { text: 'Смотри,', speaker: 'B', start: 0.9, end: 1.5 });
+  assert.deepEqual(seen[0][1], { speakers: 2 });
+  // Замены по словарю применяются уже к новым репликам.
+  assert.deepEqual(r.utterances.map(u => [u.speaker, u.transcript]), [['B', 'Да.'], ['A', 'Смотри, Хормози прав.']]);
+  assert.equal(r.replacements, 1);
+  assert.deepEqual(r.voiceCheck, { found: 2, speakers: 2, moved: 2, words: 4 });
+});
+
+test('transcribeAssembly: с relabel число людей — нижняя граница, без него — точное число, как раньше', async () => {
+  const relabel = async () => null;
+  let calls = fakeApi([() => res(200, WORDED)]);
+  await transcribeAssembly(audio, { ...OPTS, speakersExpected: 2, relabel });
+  assert.deepEqual(calls.submitBody.speaker_options, { min_speakers_expected: 2 });
+  assert.ok(!('speakers_expected' in calls.submitBody)); // вместе AssemblyAI их не принимает
+
+  calls = fakeApi([() => res(200, WORDED)]);
+  await transcribeAssembly(audio, { ...OPTS, speakersExpected: 2 });
+  assert.equal(calls.submitBody.speakers_expected, 2);
+  assert.ok(!('speaker_options' in calls.submitBody));
+
+  // Число не задано или говорит один — сводить нечего.
+  calls = fakeApi([() => res(200, WORDED), () => res(200, WORDED)]);
+  await transcribeAssembly(audio, { ...OPTS, relabel });
+  await transcribeAssembly(audio, { ...OPTS, speakersExpected: 1, relabel });
+  assert.ok(!('speaker_options' in calls.submitBodies[0]) && !('speakers_expected' in calls.submitBodies[0]));
+  assert.equal(calls.submitBodies[1].speakers_expected, 1);
+});
+
+test('transcribeAssembly: сбой relabel не стоит транскрипта — реплики AssemblyAI и причина в результате', async () => {
+  fakeApi([() => res(200, WORDED)]);
+  const r = await transcribeAssembly(audio, { ...OPTS, relabel: async () => { throw new Error('модель не загрузилась'); } });
+  assert.deepEqual(r.utterances.map(u => u.transcript), ['Да. Смотри, хармози', 'прав.']);
+  assert.deepEqual(r.voiceCheck, { error: 'модель не загрузилась' });
+});
+
+test('transcribeAssembly: слова не складываются в текст реплик — сверка не берётся, текст не меняется', async () => {
+  let called = 0;
+  const relabel = async () => { called++; return null; };
+  const broken = [
+    { ...WORDED, words: WORDED.words.slice(1) },                                             // слово потерялось
+    { ...WORDED, words: WORDED.words.map((w, i) => (i === 1 ? { ...w, speaker: null } : w)) }, // слово без спикера
+    { ...WORDED, words: undefined },
+  ];
+  for (const answer of broken) {
+    fakeApi([() => res(200, answer)]);
+    const r = await transcribeAssembly(audio, { ...OPTS, speakersExpected: 2, relabel });
+    assert.deepEqual(r.utterances.map(u => u.transcript), ['Да. Смотри, хармози', 'прав.']);
+    assert.match(r.voiceCheck.error, /не складываются/);
+  }
+  assert.equal(called, 0);
+});
+
+test('transcribeAssembly: сверять нечего или relabel не передан — реплики как есть, voiceCheck пуст', async () => {
+  fakeApi([() => res(200, WORDED)]);
+  const nothing = await transcribeAssembly(audio, { ...OPTS, relabel: async () => null });
+  assert.equal(nothing.utterances.length, 2);
+  assert.equal(nothing.voiceCheck, null);
+
+  fakeApi([() => res(200, WORDED)]);
+  assert.equal((await transcribeAssembly(audio, OPTS)).voiceCheck, null);
+
+  // Диаризация схлопнулась, реплики взяты из абзацев: спикер один, сверять нечего.
+  let called = 0;
+  fakeApi({
+    pollScript: [() => res(200, { status: 'completed', audio_duration: 600, utterances: [{ speaker: 'A', start: 0, end: 600000, text: 'Первый абзац записи. Второй абзац записи.' }], words: WORDED.words })],
+    paragraphsScript: [() => res(200, { paragraphs: [{ start: 0, end: 1000, text: 'Первый абзац записи.' }, { start: 1000, end: 2000, text: 'Второй абзац записи.' }] })],
+  });
+  const flat = await transcribeAssembly(audio, { ...OPTS, relabel: async () => { called++; return null; } });
+  assert.equal(flat.diarizationFallback, true);
+  assert.equal(called, 0);
+});
+
+test('engine transcribeToUtterances: relabel доходит до AssemblyAI', async () => {
+  const calls = fakeApi([() => res(200, WORDED)]);
+  const r = await transcribeToUtterances({ uploadUrl: 'https://u', apiKey: 'k', pollIntervalMs: 1, speakersExpected: 3, relabel: async () => null });
+  assert.deepEqual(calls.submitBody.speaker_options, { min_speakers_expected: 3 });
+  assert.equal(r.voiceCheck, null);
+});
+
 test('transcribeAssembly: неверное правило замены падает до загрузки аудио', async () => {
   const calls = fakeApi();
   await assert.rejects(transcribeAssembly(audio, { ...OPTS, replacements: [{ from: '(', to: 'x' }] }), /неверное регулярное выражение/);

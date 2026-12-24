@@ -10,6 +10,7 @@ import {
   isRussianOnUniversal2, UNIVERSAL2_WARNING, formatTs,
 } from './engine.js';
 import { compileReplacements, deepgramKeyterms, limitKeyterms } from './vocabulary.js';
+import { relabelByVoice, utterancesFromWords } from './voices.js';
 import { fetchWithTimeout, withRetry } from './http.js';
 
 // Реэкспорт ядровых утилит — публичная поверхность transcribe.js не меняется
@@ -26,6 +27,10 @@ const DEEPGRAM_TIMEOUT_MS = 30 * 60000;
 const activeTmpDirs = new Set();
 let signalsInstalled = false;
 
+// Необязательная долгая работа (сверка спикеров по голосу): первое Ctrl+C прерывает только её —
+// расшифровка уже получена и оплачена. Второе завершает программу, как обычно.
+let interruptOptional = null;
+
 function cleanAllTmpDirs() {
   for (const d of activeTmpDirs) {
     try { rmSync(d, { recursive: true, force: true }); } catch {}
@@ -37,6 +42,11 @@ function installSignalHandlers() {
   if (signalsInstalled) return;
   signalsInstalled = true;
   const onSignal = (code) => () => {
+    if (code === 130 && interruptOptional) {
+      interruptOptional();
+      interruptOptional = null;
+      return;
+    }
     const hadTmps = activeTmpDirs.size > 0;
     cleanAllTmpDirs();
     if (hadTmps) console.error(chalk.dim('\n  Прервано. Временные файлы удалены.'));
@@ -628,6 +638,18 @@ async function recheckGaps(raw, transcribePlain, { spinner, warn, quiet }) {
   }
 }
 
+// Итог сверки для человека: сколько лишних меток сведено и сколько слов сменили хозяина.
+export function describeVoiceCheck({ found, speakers, moved, words, checked }) {
+  const share = 100 * moved / words;
+  const moves = moved
+    ? `другому человеку передано ${share < 1 ? 'меньше 1' : Math.round(share)} % слов`
+    : 'слова на своих местах';
+  return [
+    found > speakers ? `меток было ${found}, людей ${speakers}` : '',
+    checked ? moves : 'голоса не различить, слова — как у AssemblyAI',
+  ].filter(Boolean).join(', ');
+}
+
 // quiet: тихий режим (`transcribe -q`, тесты) — заменяем ora-спиннер заглушкой
 // (в stdout вызывающий печатает только путь) и глушим финальный блок «Готово».
 function noopSpinner() {
@@ -652,7 +674,9 @@ function noopSpinner() {
 // quiet — без спиннера и итогового блока (тихий режим CLI `-q`, тесты). Спиннер и консоль тогда
 // молчат, поэтому ошибка, из-за которой транскрипта нет, приходит через onError(e), а
 // предупреждения (запись ушла на запасную модель, диаризация схлопнулась) — через onWarning(text).
-export async function runTranscription(source, { speakers, lang = 'ru', merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, onError, onWarning, name = '', quiet = false }) {
+// voices — подготовка сверки спикеров по голосу (prepareVoiceCheck из voiceprint.js), передаёт её CLI;
+// без неё у AssemblyAI остаётся её собственная разметка.
+export async function runTranscription(source, { speakers, lang = 'ru', merge = true, numSpeakers = 0, provider = 'deepgram', assemblyKey, speechModels, keyterms, replacements, extraReplacements, pollIntervalMs, model = 'nova-3', apiKey, outputDir, onSpeakers, onError, onWarning, name = '', quiet = false, voices = null }) {
   const auto = lang === 'auto';
   const tmp = makeTmp();
   // Предупреждение не должно стоить транскрипта: сбой в обработчике вызывающего гасим.
@@ -705,6 +729,39 @@ export async function runTranscription(source, { speakers, lang = 'ru', merge = 
         spinner.succeed('Сконвертировано в opus');
         spinner.start();
       }
+      // Готовим сверку до отправки: от неё зависит, как просить AssemblyAI о числе спикеров
+      // (relabel в assembly.js). Не вышло — распознаём, как раньше, по её разметке.
+      let relabel = null;
+      if (voices && numSpeakers !== 1) {
+        try {
+          const { embed } = await voices({ audioPath, tmp, status: m => { spinner.text = chalk.cyan(m); } });
+          relabel = async (words, { speakers: count }) => {
+            let stopped = false;
+            interruptOptional = () => { stopped = true; };
+            try {
+              const checked = await relabelByVoice(words, {
+                speakers: count,
+                embed: (from, to) => {
+                  if (stopped) throw new Error('прервано');
+                  return embed(from, to);
+                },
+                onProgress: share => {
+                  spinner.text = chalk.cyan(`Сверяю спикеров по голосу: ${Math.round(100 * share)} % (Ctrl+C — пропустить)`);
+                },
+              });
+              if (!checked) return null;
+              const { labels, ...stats } = checked;
+              return { ...stats, utterances: utterancesFromWords(words, labels) };
+            } finally {
+              interruptOptional = null;
+            }
+          };
+        } catch (e) {
+          spinner.stop();
+          warn(`Спикеры не будут сверены по голосу: ${e.message}.`);
+          spinner.start();
+        }
+      }
       spinner.text = chalk.cyan('AssemblyAI: загружаю аудио...');
       const { uploadUrl } = await uploadForAssembly({
         input: audioPath,
@@ -722,12 +779,20 @@ export async function runTranscription(source, { speakers, lang = 'ru', merge = 
       const result = await transcribeToUtterances({
         uploadUrl, lang, detectLanguage: auto, diarization: true,
         speakersExpected: numSpeakers, apiKey: assemblyKey,
-        speechModels, keyterms, replacements, extraReplacements, pollIntervalMs,
+        speechModels, keyterms, replacements, extraReplacements, relabel, pollIntervalMs,
         log: m => { spinner.text = chalk.cyan(`AssemblyAI: ${m}`); },
       });
       spinner.succeed(`AssemblyAI: ${result.speakers} спикеров${result.speechModel ? `, модель ${result.speechModel}` : ''}`);
       if (result.diarizationFallback) {
         warn('Диаризация не разделила реплики — таймстампы проставлены по абзацам, спикеры не размечены.');
+      }
+      if (result.voiceCheck?.error) {
+        // Точного числа людей в запросе уже не было — меток может оказаться больше.
+        const extra = numSpeakers && result.speakers > numSpeakers
+          ? `, спикеров в ней ${result.speakers}: лишних можно объединить, дав им одно имя` : '';
+        warn(`Спикеры не сверены по голосу: ${result.voiceCheck.error}. Разметка — как у AssemblyAI${extra}.`);
+      } else if (result.voiceCheck && !quiet) {
+        console.log(chalk.dim(`  Спикеры сверены по голосу: ${describeVoiceCheck(result.voiceCheck)}`));
       }
       if (isRussianOnUniversal2(result.speechModel, result.language || (auto ? '' : lang))) {
         warn(`Внимание: ${UNIVERSAL2_WARNING}`);

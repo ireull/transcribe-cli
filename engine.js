@@ -242,9 +242,11 @@ export function isRussianOnUniversal2(speechModel, language) {
  * ровно он при любом языке, [] — не слать / не применять. extraReplacements добавляются к тому,
  * что получилось. Перенос обрывков от языка не зависит.
  *
+ * relabel — сверка спикеров по голосу (см. transcribeAssembly); без неё — разметка AssemblyAI.
+ *
  * @returns {Promise<{utterances:Array, duration:number, speakers:number,
  *                    diarizationFallback:boolean, speechModel:string, language:string,
- *                    replacements:number}>}
+ *                    replacements:number, voiceCheck:object|null}>}
  */
 export async function transcribeToUtterances({
   input,
@@ -259,6 +261,7 @@ export async function transcribeToUtterances({
   mergeFragments = true,
   replacements = null,
   extraReplacements = [],
+  relabel = null,
   pollIntervalMs,
   pollTimeoutMs,
   uploadTimeoutMs,
@@ -287,6 +290,7 @@ export async function transcribeToUtterances({
     keyterms: limitKeyterms(orBuiltIn(keyterms, ASSEMBLY_KEYTERMS)),
     mergeFragments,
     replacements: rules,
+    relabel,
     // Поллинг-ручки пробрасываем только если заданы — дефолты живут в assembly.js.
     ...(pollIntervalMs != null ? { pollIntervalMs } : {}),
     ...(pollTimeoutMs != null ? { pollTimeoutMs } : {}),
@@ -308,6 +312,7 @@ export async function transcribeToUtterances({
       speechModel: result.speechModel,
       language: result.language,
       replacements: result.replacements,
+      voiceCheck: result.voiceCheck,
     };
   };
 

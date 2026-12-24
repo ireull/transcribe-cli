@@ -12,7 +12,7 @@ export const FLAGS = [
   { key: 'lang', long: 'lang', short: 'l', value: 'код', help: 'язык записи: ru, en, … или auto — определить' },
   { key: 'speakers', long: 'speakers', short: 's', negatable: true, help: 'разделять спикеров (без них — сплошной текст)' },
   { key: 'merge', long: 'merge', negatable: true, help: 'склеивать подряд идущие реплики одного спикера' },
-  { key: 'speakersExpected', long: 'speakers-expected', short: 'n', value: 'N', help: 'сколько спикеров в записи: AssemblyAI ищет столько, Deepgram раздаёт реплики лишних' },
+  { key: 'speakersExpected', long: 'speakers-expected', short: 'n', value: 'N', help: 'сколько спикеров в записи: лишних AssemblyAI сводит по голосу, Deepgram раздаёт их реплики' },
   { key: 'rename', long: 'rename', short: 'r', help: 'после транскрипции спросить имена спикеров' },
   { key: 'model', long: 'model', value: 'id', help: 'модель: у Deepgram одна, у AssemblyAI — список через запятую' },
   { key: 'outputDir', long: 'output-dir', short: 'o', value: 'папка', help: 'куда сохранить (иначе рядом с файлом, для ссылки — текущая папка)' },
